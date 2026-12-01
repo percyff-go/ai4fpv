@@ -62,7 +62,7 @@ Engine choice, the run-time budget for deep BMC, and state-explosion remedies: `
 ### Phase 3: Triage counterexamples
 `fv_inspect_cex(vcd_path=..., signals=[...])`, then by `trace_type`:
 - **`bmc_cex`** is reachable from reset. It is an RTL bug, a wrong assertion, or a missing environment guarantee. Add an `assume` only for a documented guarantee, and re-run cover afterwards.
-- **`k_induction_cex`**: see rule 3; look at `step_0_state`.
+- **`k_induction_cex`**: see rule 3; look at `step_0_state` and, if present, `step_0_constant_signals`. Say why step 0 cannot be reached from reset before you add an invariant, and check that the invariant is false at step 0 of this trace. In which order to add invariants: `references/solver_escalation.md` §5.
 
 ### Phase 4: Equivalence checking
 - **RTL vs RTL** (refactoring, state re-encoding): `fv_run_sec_rtl(gold_files=..., gate_files=..., top_module=...)`. A latency change needs a hand-written miter (`method="miter_dprove"`).

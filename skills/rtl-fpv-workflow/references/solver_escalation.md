@@ -66,10 +66,15 @@ SMT-based BMC cost generally grows faster than linearly with depth, so "just rai
 ## 5. K-Induction Triage Cheat Sheet
 
 When `smtbmc` `prove` fails in the induction step (`trace_induct.vcd`):
-1. Run `fv_inspect_cex(".../trace_induct.vcd", only_changing_signals=True)`.
-2. Inspect `step_0_state`: k-induction starts from an **arbitrary** register state that satisfies past assumptions/assertions, NOT from reset.
-3. Common missing helper invariants:
-   - **Pointer / count consistency**: `count == (wr_ptr - rd_ptr)` and `full == (count == DEPTH)` and `empty == (count == 0)`.
-   - **One-hot / legal FSM state**: `state inside {IDLE, REQ, WAIT, DONE}` (no unreachable encodings).
-   - **Pipeline valid monotonicity**: `stage2_valid -> !rst_n` or mutual exclusion of mutually exclusive flags.
-4. Add the invariant as an **`assert`** (never `assume`!), so the solver must prove it holds from reset AND inductively.
+1. Run `fv_inspect_cex(".../trace_induct.vcd", signals=[...])` naming the state registers in the failing property's cone. `only_changing_signals=True` leaves every signal that keeps one value for the whole trace out of the table and out of `step_0_state`; on an induction trace they come back in `step_0_constant_signals`. Read them: an FSM parked in an unused encoding never changes, and it is what you are looking for.
+2. Inspect step 0: k-induction starts from an **arbitrary** register state that satisfies the assumptions and assertions, NOT from reset. Say in one sentence why that state cannot be reached from reset. The helper invariant you then add is the check of that sentence: if it fails from reset, the state is reachable and the original failure is real, just deeper than the earlier BMC depth.
+3. Add helper invariants in dependency order. Step 0 of an unconstrained design is wrong in several ways at once, and the local ones hide the rest:
+   1. **Local legality** (depends on nothing else): legal FSM encodings (`state inside {IDLE, REQ, WAIT, DONE}`), one-hot, counter and pointer ranges.
+   2. **Relations between registers**: `count == (wr_ptr - rd_ptr)`, `full == (count == DEPTH)`, `empty == (count == 0)`, mutual exclusion of flags, a stage's `valid` implying what the previous stage recorded.
+   3. **The property you wanted in the first place.**
+
+   Re-run after each level and read the new trace instead of guessing the next level.
+4. Add every invariant as an **`assert`** (never `assume`!), so it is proved from reset AND inductively. In `mode="prove"` all assertions of the harness form one joint induction hypothesis, so invariants that only hold together are proved together there. `fv_prove_per_property` proves each assertion on its own cone without the others as lemmas: good for level 1, but for a mutually dependent group PDR has to rediscover the rest by itself and may time out.
+5. Before a re-run that takes long, check the new invariant against the trace you already have: it must be false at step 0. If it is true there, it does not exclude this counterexample.
+
+A property that only times out (no trace at all) gives you nothing to triage. Run it under `mode="prove"` with a small depth to get an induction trace, then proceed as above.

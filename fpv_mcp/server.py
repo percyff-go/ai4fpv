@@ -500,6 +500,10 @@ def fv_inspect_cex(
     are hidden unless include_witness=True. changes_only=True omits rows identical to the previous
     one. Use start_step/end_step to zoom into a window when `omitted_steps` is reported, and
     aliases={"pattern": "short_name"} to rename columns.
+
+    only_changing_signals=True drops every signal that keeps one value for the whole trace, listed
+    patterns included. On an induction trace those are returned in `step_0_constant_signals`
+    (a register parked at an unreachable value never changes, and is what you are looking for).
     """
     return inspect_cex(
         vcd_path=vcd_path,
@@ -814,6 +818,8 @@ def fv_generate_report(
     the report cannot be re-checked later), the returned Markdown is plain text that can be edited
     afterwards, and only the runs you list appear — list EVERY run on the same inputs, including
     failed ones. It makes an honest report easy; it does not make a dishonest one impossible.
+    If an input file changed between the listed runs, the report and `warnings` / `input_drift` say
+    which runs saw which version: results on different versions do not support one another.
     Pass `property_sources` (e.g. `{"a_no_overflow": "spec:FIFO-REQ-01", "h_cnt_bound": "impl"}`)
     to separately track specification-anchored vs implementation-derived properties.
     Pass `evidence_dir` ONLY if you explicitly want to archive JSON snapshots & traces to disk
@@ -876,9 +882,23 @@ def fv_generate_report(
             f"- **Property Provenance Breakdown**: {spec_count} specification-anchored (`spec:*`), "
             f"{impl_count} implementation/helper (`impl`)"
         )
+    drift = reg_summary["input_drift"] if reg_summary else []
+    warnings: list[str] = []
     if reg_summary and reg_summary["input_hashes"]:
-        hash_str = ", ".join(f"`{k}`=`{v}`" for k, v in sorted(reg_summary["input_hashes"].items()))
+        drifted = {d["file"] for d in drift}
+        hash_str = ", ".join(
+            f"`{k}`=**differs between runs**" if k in drifted else f"`{k}`=`{v}`"
+            for k, v in sorted(reg_summary["input_hashes"].items())
+        )
         lines.append(f"- **Input File SHA-256 (16-hex)**: {hash_str}")
+    for d in drift:
+        vers = "; ".join(f"`{v['sha']}` in {', '.join(v['run_ids'])}" for v in d["versions"])
+        warnings.append(
+            f"Input drift: `{d['file']}` was not the same file content in every listed run ({vers}). "
+            "Runs on different versions do not support one another (for example a cover run does not show "
+            "that a later, edited harness is non-vacuous). Re-run on the final inputs, or drop the superseded runs."
+        )
+        lines.append(f"- **WARNING - {warnings[-1]}**")
     if exported_evidence:
         lines.append(f"- **Exported Evidence Archive**: `{exported_evidence['manifest']}`")
 
@@ -947,6 +967,8 @@ def fv_generate_report(
         "verified_from_registry": verified_binding,
         "bound_run_ids": list(run_ids or []),
         "input_hashes": reg_summary["input_hashes"] if reg_summary else {},
+        "input_drift": drift,
+        "warnings": warnings,
         "exported_evidence": exported_evidence,
         "cleaned_temp_dirs": cleaned,
         "report_markdown": "\n".join(lines) + "\n",

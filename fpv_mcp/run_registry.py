@@ -15,6 +15,7 @@ import copy
 import datetime as _dt
 import hashlib
 import json
+import os
 import shutil
 import threading
 from pathlib import Path
@@ -23,22 +24,55 @@ from typing import Any, Optional, Sequence
 from .config import DEFAULT_CONFIG, FPVConfig
 
 
-def hash_input_files(files: Sequence[str | Path]) -> dict[str, str]:
-    """Compute SHA-256 digests (first 16 hex chars) for existing input files."""
-    hashes: dict[str, str] = {}
+def hash_input_paths(files: Sequence[str | Path]) -> list[dict[str, str]]:
+    """SHA-256 digests (first 16 hex chars) of the existing input files, one entry per distinct path.
+
+    Entries are identified by resolved path, not by file name: the gold and gate files of an
+    equivalence check usually share a name, and keyed by name one would silently replace the other.
+    """
+    seen: set[str] = set()
+    entries: list[dict[str, str]] = []
     for f in files or ():
-        p = Path(f)
-        if not p.exists() or not p.is_file():
+        try:
+            p = Path(f).resolve()
+        except OSError:
             continue
+        key = os.path.normcase(str(p))
+        if key in seen or not p.is_file():
+            continue
+        seen.add(key)
         h = hashlib.sha256()
         try:
             with p.open("rb") as fh:
                 for chunk in iter(lambda: fh.read(65536), b""):
                     h.update(chunk)
-            hashes[p.name] = h.hexdigest()[:16]
         except OSError:
             continue
-    return hashes
+        entries.append({"path": str(p), "sha": h.hexdigest()[:16]})
+    return entries
+
+
+def display_names(paths: Sequence[str]) -> dict[str, str]:
+    """Shortest trailing part of each path that tells it apart: the file name unless two files share it."""
+    parts = {p: Path(p).parts for p in paths}
+    depth = {p: 1 for p in paths}
+    while True:
+        names = {p: "/".join(parts[p][-depth[p] :]) for p in paths}
+        owners: dict[str, list[str]] = {}
+        for p, n in names.items():
+            owners.setdefault(os.path.normcase(n), []).append(p)
+        grow = [p for ps in owners.values() if len(ps) > 1 for p in ps if depth[p] < len(parts[p])]
+        if not grow:
+            return names
+        for p in grow:
+            depth[p] += 1
+
+
+def hash_input_files(files: Sequence[str | Path]) -> dict[str, str]:
+    """`{name: digest}` for the existing input files; same-named files are told apart by their directory."""
+    entries = hash_input_paths(files)
+    names = display_names([e["path"] for e in entries])
+    return {names[e["path"]]: e["sha"] for e in entries}
 
 
 def _sby_status_label(res: dict[str, Any]) -> str:
@@ -72,12 +106,15 @@ class RunRegistry:
             self._seq += 1
             short_tool = tool.removeprefix("fv_")
             run_id = f"run_{self._seq:04d}_{short_tool}"
+            entries = hash_input_paths(input_files)
+            names = display_names([e["path"] for e in entries])
             rec = {
                 "run_id": run_id,
                 "tool": tool,
                 "timestamp_utc": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "oss_cad_dir": str(config.oss_cad_dir) if config.oss_cad_dir else None,
-                "input_hashes": hash_input_files(input_files),
+                "input_files": entries,
+                "input_hashes": {names[e["path"]]: e["sha"] for e in entries},
                 "metadata": copy.deepcopy(metadata or {}),
                 "result": copy.deepcopy(result),
             }
@@ -113,14 +150,20 @@ class RunRegistry:
         frontends: list[str] = []
         max_cover_step: Optional[int] = None
         mutation_notes: list[str] = []
-        all_hashes: dict[str, str] = {}
         trace_paths: list[str] = []
+        # Per input file (by path): every digest seen, and which runs saw it. A file with more than
+        # one digest was edited between the listed runs, so those runs checked different designs.
+        versions: dict[str, dict[str, list[str]]] = {}
+        shown_path: dict[str, str] = {}
 
         for rec in records:
             rid = rec["run_id"]
             tool = rec["tool"]
             res = rec["result"]
-            all_hashes.update(rec.get("input_hashes", {}))
+            for entry in rec.get("input_files", []):
+                key = os.path.normcase(entry["path"])
+                shown_path.setdefault(key, entry["path"])
+                versions.setdefault(key, {}).setdefault(entry["sha"], []).append(rid)
             fe = res.get("frontend")
             if fe and fe not in frontends:
                 frontends.append(str(fe))
@@ -197,6 +240,21 @@ class RunRegistry:
                         }
                     )
 
+        names = display_names(list(shown_path.values()))
+        all_hashes: dict[str, str] = {}
+        input_drift: list[dict[str, Any]] = []
+        for key, by_sha in versions.items():
+            name = names[shown_path[key]]
+            all_hashes[name] = list(by_sha)[-1]  # the digest of the latest listed run
+            if len(by_sha) > 1:
+                input_drift.append(
+                    {
+                        "file": name,
+                        "path": shown_path[key],
+                        "versions": [{"sha": sha, "run_ids": rids} for sha, rids in by_sha.items()],
+                    }
+                )
+
         return {
             "records": records,
             "rows": rows,
@@ -204,6 +262,7 @@ class RunRegistry:
             "max_cover_step": max_cover_step,
             "mutation_summary": "; ".join(mutation_notes) if mutation_notes else None,
             "input_hashes": all_hashes,
+            "input_drift": input_drift,
             "trace_paths": trace_paths,
         }
 
@@ -219,6 +278,7 @@ class RunRegistry:
                     "exported_at_utc": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                     "run_ids": list(run_ids),
                     "input_hashes": summary["input_hashes"],
+                    "input_drift": summary["input_drift"],
                     "runs": summary["records"],
                 },
                 indent=2,

@@ -130,6 +130,9 @@ def _match_signals(
     return filtered[:max_signals] if max_signals is not None else filtered
 
 
+_MAX_CONSTANT_SIGNALS = 40
+
+
 def inspect_cex(
     vcd_path: str | Path,
     *,
@@ -159,11 +162,15 @@ def inspect_cex(
 
     unmatched: list[str] = []
     origin: dict[str, str] = {}
+    held_constant: list[str] = []  # matched, but dropped from the table by only_changing_signals
     if only_changing_signals and len(times) > 1:
         # Filter changing signals across ALL matching candidates BEFORE capping to max_signals
         candidates = _match_signals(all_sigs, signals, None, include_witness, unmatched, origin)
         changing = [s for s in candidates if len(set(vals.get(s, {}).values())) > 1]
         selected = (changing or candidates)[:max_signals]
+        if changing:
+            shown = set(changing)
+            held_constant = [s for s in candidates if s not in shown]
     else:
         selected = _match_signals(all_sigs, signals, max_signals, include_witness, unmatched, origin)
 
@@ -234,6 +241,10 @@ def inspect_cex(
     is_induct = "induct" in Path(vcd_path).name.lower()
     step0_state = step_rows[0] if step_rows else {}
 
+    # In an induction trace the unreachable part of step 0 is often a register that then never
+    # changes (an FSM parked in an unused encoding). only_changing_signals drops exactly those from
+    # the table, so report them separately instead of letting step_0_state look complete.
+    extra: dict[str, Any] = {}
     diagnosis_hint = ""
     if is_induct:
         diagnosis_hint = (
@@ -241,6 +252,22 @@ def inspect_cex(
             "if step 0 starts in an unreachable combination of internal registers/counters/queues, "
             "add a helper invariant (assert, NOT assume) ruling out that unreachable state rather than editing RTL."
         )
+        if held_constant:
+            listed = held_constant[:_MAX_CONSTANT_SIGNALS]
+            extra["step_0_constant_signals"] = {
+                s: (vals[s][min(vals[s])] if vals.get(s) else "?") for s in listed
+            }
+            extra["constant_signals_omitted"] = len(held_constant) - len(listed)
+            diagnosis_hint += (
+                " only_changing_signals left out the signals that keep one value for the whole trace; they are "
+                "in step_0_constant_signals. Read those too: a register stuck at an unreachable value is a "
+                "typical cause"
+                + (
+                    f" ({extra['constant_signals_omitted']} more not listed: name the state registers in `signals`)."
+                    if extra["constant_signals_omitted"]
+                    else "."
+                )
+            )
     else:
         diagnosis_hint = (
             "This is a bounded/from-reset counterexample. Verify whether input assumptions at steps 0..N "
@@ -261,6 +288,7 @@ def inspect_cex(
         "sampling": "one row per clock cycle" if half_step is not None else "one row per VCD timestamp",
         "witness_signal_count": len(witness_sigs),
         "step_0_state": step0_state,
+        **extra,
         "final_step_state": step_rows[-1] if step_rows else {},
         "diagnosis_hint": diagnosis_hint,
         "table_markdown": "\n".join(md_lines),

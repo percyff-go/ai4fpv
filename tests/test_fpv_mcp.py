@@ -1292,6 +1292,90 @@ class TestAI4FPVLocalE2E(unittest.TestCase):
             cleanup_all_retained()
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_17_induction_constants_and_input_drift(self) -> None:
+        """A register parked at an unreachable value must stay visible; edited inputs must be reported."""
+        from fpv_mcp.run_registry import DEFAULT_REGISTRY, hash_input_files
+
+        tmp = Path(tempfile.mkdtemp(prefix="ai4fpv_test_drift_"))
+        try:
+            # 1. Induction trace whose unreachable part (st == 3) never changes during the trace.
+            sv = tmp / "stuck.sv"
+            sv.write_text(
+                "module stuck (input logic clk, input logic rst, output logic [1:0] st, output logic [3:0] cnt);\n"
+                "  always_ff @(posedge clk) begin\n"
+                "    if (rst) begin st <= 2'd0; cnt <= 4'd0; end\n"
+                "    else begin\n"
+                "      cnt <= cnt + 4'd1;\n"
+                "      case (st)\n"
+                "        2'd0: st <= 2'd1;\n"
+                "        2'd1: st <= 2'd2;\n"
+                "        2'd2: st <= 2'd0;\n"
+                "        default: st <= st;\n"
+                "      endcase\n"
+                "    end\n"
+                "  end\n"
+                "  logic f_past_valid = 1'b0;\n"
+                "  always_ff @(posedge clk) f_past_valid <= 1'b1;\n"
+                "  always_comb if (!f_past_valid) assume (rst);\n"
+                "  a_no_bad: assert property (@(posedge clk) disable iff (rst) !(st == 2'd3 && cnt == 4'd15));\n"
+                "endmodule\n",
+                encoding="utf-8",
+            )
+            res = fv_run_sby(files=[str(sv)], top="stuck", mode="prove", depth=5, keep_traces=True)
+            induct = [t for t in res.get("trace_files", []) if "induct" in Path(t).name]
+            self.assertTrue(induct, f"expected an induction counterexample: {res}")
+
+            cex = fv_inspect_cex(vcd_path=induct[0], signals=["st", "cnt"], only_changing_signals=True)
+            self.assertEqual(cex["trace_type"], "k_induction_cex")
+            self.assertNotIn("stuck.st", cex["step_0_state"])  # filtered from the table ...
+            self.assertEqual(cex["step_0_constant_signals"], {"stuck.st": "11"})  # ... but not lost
+            self.assertEqual(cex["constant_signals_omitted"], 0)
+            self.assertIn("step_0_constant_signals", cex["diagnosis_hint"])
+
+            unfiltered = fv_inspect_cex(vcd_path=induct[0], signals=["st", "cnt"])
+            self.assertEqual(unfiltered["step_0_state"]["stuck.st"], "11")
+            self.assertNotIn("step_0_constant_signals", unfiltered)
+
+            # 2. Files that share a name (gold / gate of an equivalence check) keep separate digests.
+            (tmp / "gold").mkdir()
+            (tmp / "gate").mkdir()
+            gold, gate = tmp / "gold" / "top.sv", tmp / "gate" / "top.sv"
+            gold.write_text("module top; endmodule\n", encoding="utf-8")
+            gate.write_text("module top; wire w; endmodule\n", encoding="utf-8")
+            hashes = hash_input_files([str(gold), str(gate), str(gold), str(sv)])
+            self.assertEqual(set(hashes), {"gold/top.sv", "gate/top.sv", "stuck.sv"})
+            self.assertNotEqual(hashes["gold/top.sv"], hashes["gate/top.sv"])
+
+            # 3. A harness edited between two listed runs is reported; unchanged inputs are not.
+            def record(mode: str) -> str:
+                fake = {"mode": mode, "status": "PASS", "engine": "smtbmc", "depth": 5, "elapsed_sec": 0.1}
+                return DEFAULT_REGISTRY.record("fv_run_sby", result=fake, input_files=[str(sv), str(gold)])["run_id"]
+
+            report_args = dict(
+                module_name="stuck", frontend="slang", proof_type="BMC", bridging_status="None",
+                parameters_used={}, production_extrapolation="n/a", assumptions=[],
+            )
+            cover_run, bmc_run = record("cover"), record("bmc")
+            same = fv_generate_report(run_ids=[cover_run, bmc_run], **report_args)
+            self.assertEqual((same["input_drift"], same["warnings"]), ([], []))
+            self.assertNotIn("differs between runs", same["report_markdown"])
+
+            sv.write_text(sv.read_text(encoding="utf-8") + "// harness edited after the cover run\n", encoding="utf-8")
+            prove_run = record("prove")
+            mixed = fv_generate_report(run_ids=[cover_run, bmc_run, prove_run], **report_args)
+            self.assertEqual([d["file"] for d in mixed["input_drift"]], ["stuck.sv"])
+            by_runs = [v["run_ids"] for v in mixed["input_drift"][0]["versions"]]
+            self.assertEqual(by_runs, [[cover_run, bmc_run], [prove_run]])
+            self.assertEqual(len(mixed["warnings"]), 1)
+            self.assertIn("Input drift: `stuck.sv`", mixed["report_markdown"])
+            self.assertIn("`stuck.sv`=**differs between runs**", mixed["report_markdown"])
+
+            final_only = fv_generate_report(run_ids=[prove_run], **report_args)
+            self.assertEqual(final_only["warnings"], [])
+        finally:
+            cleanup_all_retained()
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()
