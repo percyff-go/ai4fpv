@@ -1,0 +1,244 @@
+"""In-memory Run Registry that lets a report be filled in from the server's own run records.
+
+Respects the local-PC zero-junk-files constraint by keeping run records in process memory
+by default (zero disk writes) while allowing explicit export to an `evidence_dir` on demand.
+
+What this does and does not give: within one server session, a report built from `run_ids`
+cannot carry a verdict the tools did not produce for those runs. It is NOT tamper-evident:
+records vanish when the server restarts, the report is editable text, and the caller chooses
+which runs to list.
+"""
+
+from __future__ import annotations
+
+import copy
+import datetime as _dt
+import hashlib
+import json
+import shutil
+import threading
+from pathlib import Path
+from typing import Any, Optional, Sequence
+
+from .config import DEFAULT_CONFIG, FPVConfig
+
+
+def hash_input_files(files: Sequence[str | Path]) -> dict[str, str]:
+    """Compute SHA-256 digests (first 16 hex chars) for existing input files."""
+    hashes: dict[str, str] = {}
+    for f in files or ():
+        p = Path(f)
+        if not p.exists() or not p.is_file():
+            continue
+        h = hashlib.sha256()
+        try:
+            with p.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(65536), b""):
+                    h.update(chunk)
+            hashes[p.name] = h.hexdigest()[:16]
+        except OSError:
+            continue
+    return hashes
+
+
+def _sby_status_label(res: dict[str, Any]) -> str:
+    """Report label for an SBY run: the engine status, qualified when the task declared `expect`."""
+    status = str(res.get("status", "UNKNOWN"))
+    expected = str(res.get("expected_status") or "pass")
+    met = res.get("expectation_met")
+    if expected == "pass" or met is None:
+        return status
+    return f"{status} (expected: {expected})" if met else f"{status} (UNEXPECTED: task declared expect {expected})"
+
+
+class RunRegistry:
+    """Thread-safe in-memory store of real MCP verification tool invocations."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._seq = 0
+        self._records: dict[str, dict[str, Any]] = {}
+
+    def record(
+        self,
+        tool: str,
+        *,
+        result: dict[str, Any],
+        input_files: Sequence[str | Path] = (),
+        metadata: Optional[dict[str, Any]] = None,
+        config: FPVConfig = DEFAULT_CONFIG,
+    ) -> dict[str, Any]:
+        with self._lock:
+            self._seq += 1
+            short_tool = tool.removeprefix("fv_")
+            run_id = f"run_{self._seq:04d}_{short_tool}"
+            rec = {
+                "run_id": run_id,
+                "tool": tool,
+                "timestamp_utc": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "oss_cad_dir": str(config.oss_cad_dir) if config.oss_cad_dir else None,
+                "input_hashes": hash_input_files(input_files),
+                "metadata": copy.deepcopy(metadata or {}),
+                "result": copy.deepcopy(result),
+            }
+            self._records[run_id] = rec
+            return {
+                "run_id": run_id,
+                "input_hashes": rec["input_hashes"],
+            }
+
+    def get(self, run_id: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            rec = self._records.get(run_id)
+            return copy.deepcopy(rec) if rec is not None else None
+
+    def list_ids(self) -> list[str]:
+        with self._lock:
+            return list(self._records.keys())
+
+    def summarize_for_report(self, run_ids: Sequence[str]) -> dict[str, Any]:
+        """Extract report rows, cover depth, mutation & SEC facts from recorded runs."""
+        missing = []
+        records: list[dict[str, Any]] = []
+        for rid in run_ids:
+            rec = self.get(rid)
+            if rec is None:
+                missing.append(rid)
+            else:
+                records.append(rec)
+        if missing:
+            raise KeyError(f"Unknown run_id(s) not found in current MCP session registry: {missing}")
+
+        rows: list[dict[str, Any]] = []
+        frontends: list[str] = []
+        max_cover_step: Optional[int] = None
+        mutation_notes: list[str] = []
+        all_hashes: dict[str, str] = {}
+        trace_paths: list[str] = []
+
+        for rec in records:
+            rid = rec["run_id"]
+            tool = rec["tool"]
+            res = rec["result"]
+            all_hashes.update(rec.get("input_hashes", {}))
+            fe = res.get("frontend")
+            if fe and fe not in frontends:
+                frontends.append(str(fe))
+            for tp in res.get("trace_files", []) or []:
+                if tp not in trace_paths:
+                    trace_paths.append(tp)
+
+            if tool == "fv_run_sby":
+                mode = res.get("mode", "sby")
+                if mode == "cover" and res.get("max_cover_step") is not None:
+                    mcs = int(res["max_cover_step"])
+                    max_cover_step = mcs if max_cover_step is None else max(max_cover_step, mcs)
+                rows.append(
+                    {
+                        "run_id": rid,
+                        "name": f"sby:{mode} ({res.get('engine', '')})",
+                        "mode": mode,
+                        "status": _sby_status_label(res),
+                        "depth_or_time": f"depth={res.get('depth', '-')}, {res.get('elapsed_sec', '-')}s",
+                    }
+                )
+            elif tool == "fv_prove_per_property":
+                for p in res.get("properties", []):
+                    rows.append(
+                        {
+                            "run_id": rid,
+                            "name": p.get("property") or p.get("name") or f"prop_{p.get('index')}",
+                            "src": p.get("src"),
+                            "mode": p.get("engine_used", "abc pdr"),
+                            "status": p.get("verdict", "UNKNOWN"),
+                            "depth_or_time": f"{p.get('elapsed_sec', '-')}s"
+                            + (f" (cex@{p['cex_frame']})" if p.get("cex_frame") is not None else ""),
+                        }
+                    )
+            elif tool in ("fv_run_sec_rtl", "fv_run_sec_netlist"):
+                sem = res.get("equivalence_semantics") or res.get("method", "sec")
+                rows.append(
+                    {
+                        "run_id": rid,
+                        "name": f"{tool.removeprefix('fv_')}:{res.get('top_module') or res.get('miter_top') or ''}",
+                        "mode": f"{res.get('method', 'sec')} [{sem}]",
+                        "status": res.get("verdict", "UNKNOWN"),
+                        "depth_or_time": f"{res.get('elapsed_sec', '-')}s"
+                        + (f" (cex@{res['cex_frame']})" if res.get("cex_frame") is not None else ""),
+                    }
+                )
+            elif tool == "fv_check_mutation":
+                if "detection_rate_pct" in res:
+                    mutation_notes.append(
+                        f"[{rid}] random: caught={res.get('caught')}/{res.get('sampled_mutations')} "
+                        f"({res.get('detection_rate_pct')}%, baseline={res.get('baseline_status', res.get('verdict'))})"
+                    )
+                    rows.append(
+                        {
+                            "run_id": rid,
+                            "name": f"mutation:random({res.get('target_module', '')})",
+                            "mode": f"abc bmc3 (depth={res.get('bmc_depth', '-')})",
+                            "status": res.get("verdict") or f"{res.get('detection_rate_pct', 0)}%",
+                            "depth_or_time": f"caught={res.get('caught')}, escaped={res.get('escaped')}",
+                        }
+                    )
+                else:
+                    mutation_notes.append(
+                        f"[{rid}] targeted: caught={res.get('caught')}/{res.get('total_mutations')} "
+                        f"(ok={res.get('ok')}, baseline={res.get('baseline_status', res.get('verdict'))})"
+                    )
+                    rows.append(
+                        {
+                            "run_id": rid,
+                            "name": "mutation:targeted",
+                            "mode": "sby",
+                            "status": "PASS" if res.get("ok") else (res.get("verdict") or "FAIL"),
+                            "depth_or_time": f"caught={res.get('caught')}/{res.get('total_mutations')}",
+                        }
+                    )
+
+        return {
+            "records": records,
+            "rows": rows,
+            "frontends": frontends,
+            "max_cover_step": max_cover_step,
+            "mutation_summary": "; ".join(mutation_notes) if mutation_notes else None,
+            "input_hashes": all_hashes,
+            "trace_paths": trace_paths,
+        }
+
+    def export_evidence(self, run_ids: Sequence[str], evidence_dir: str | Path) -> dict[str, Any]:
+        """Explicitly persist run JSON snapshots & available trace files to a user-chosen directory."""
+        summary = self.summarize_for_report(run_ids)
+        dst_dir = Path(evidence_dir).resolve()
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        manifest_path = dst_dir / "evidence_manifest.json"
+        manifest_path.write_text(
+            json.dumps(
+                {
+                    "exported_at_utc": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "run_ids": list(run_ids),
+                    "input_hashes": summary["input_hashes"],
+                    "runs": summary["records"],
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        copied_traces: list[str] = []
+        for tp in summary["trace_paths"]:
+            src = Path(tp)
+            if src.exists() and src.is_file():
+                dst = dst_dir / src.name
+                shutil.copy2(src, dst)
+                copied_traces.append(str(dst))
+        return {
+            "evidence_dir": str(dst_dir),
+            "manifest": str(manifest_path),
+            "copied_traces": copied_traces,
+        }
+
+
+DEFAULT_REGISTRY = RunRegistry()

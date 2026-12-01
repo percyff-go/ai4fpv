@@ -1,0 +1,972 @@
+"""AI4FPV MCP Server exposing deterministic RTL Formal Verification tools over stdio."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import datetime
+import functools
+import threading
+import time
+from typing import Any, Optional
+
+import anyio
+import anyio.to_thread
+
+from .config import DEFAULT_CONFIG, OSS_CAD_SETUP_HINT
+from .models_catalog import list_models, vendor_library
+from .mutation_engine import check_mutation_coverage, check_targeted_mutations
+from .remote import check_ssh_host
+from .run_registry import DEFAULT_REGISTRY
+from .runner import CURRENT_CONTROL, RunControl, cleanup_all_retained, run_command
+from .sby_engine import _parse_sby_output, condense_sby_log, prove_per_property, run_sby
+from .sec_engine import run_sec_netlist, run_sec_rtl
+from .vcd_cex import inspect_cex
+from .yosys_utils import analyze_design, export_yosys_netlist
+
+try:
+    from mcp.server.mcpserver import MCPServer as _MCPServerBase
+except ImportError:
+    from mcp.server.fastmcp import FastMCP as _MCPServerBase  # type: ignore
+
+mcp = _MCPServerBase(
+    name="fpv-mcp",
+    instructions=(
+        "AI4FPV: Deterministic RTL Formal Verification MCP Server built on OSS CAD Suite "
+        "(Yosys/Slang, SymbiYosys, ABC, Bitwuzla/Boolector/Yices/Z3/Pono). "
+        "Follow the rtl-fpv-workflow skill: analyze COI first, run cover before BMC, "
+        "use per-property ABC PDR before monolithic prove, inspect CEX traces via fv_inspect_cex, "
+        "and gate sign-off with mutation checks and semantic bridging."
+    ),
+)
+
+
+def _cancellable_tool(fn: Any) -> Any:
+    """
+    Register a long-running synchronous tool so that a client-side cancel actually stops it.
+
+    The SDK runs a plain `def` tool on a worker thread and cannot interrupt it: when the client
+    cancels or aborts the request (for example after its ~30 minute silence limit) the solvers
+    would keep running until `timeout_sec`. This wrapper gives the call a RunControl, visible to
+    every `run_command` through `CURRENT_CONTROL`, and kills those process trees on cancellation.
+    The module-level name stays the plain synchronous function for direct (test) callers.
+    """
+
+    @functools.wraps(fn)
+    async def wrapper(*args: Any, **kwargs: Any) -> Any:
+        control = RunControl()
+        token = CURRENT_CONTROL.set(control)
+        try:
+            return await anyio.to_thread.run_sync(functools.partial(fn, *args, **kwargs), abandon_on_cancel=True)
+        except anyio.get_cancelled_exc_class():
+            control.cancel()
+            raise
+        finally:
+            CURRENT_CONTROL.reset(token)
+
+    mcp.tool()(wrapper)
+    return fn
+
+
+@mcp.tool()
+def fv_env_check(check_remote: bool = False, ssh_host: Optional[str] = None) -> dict[str, Any]:
+    """
+    Check local OSS CAD Suite tools (yosys, slang plugin, sby, abc, solvers) and versions.
+    Set check_remote=True ONLY when explicitly requested to probe remote SSH testhost.
+    """
+    cfg = DEFAULT_CONFIG
+    tools_to_check = [
+        "yosys",
+        "sby",
+        "yosys-abc",
+        "bitwuzla",
+        "boolector",
+        "yices",
+        "z3",
+        "pono",
+        "avy",
+        "eqy",
+        "mcy",
+    ]
+    found: dict[str, dict[str, Any]] = {}
+    for t in tools_to_check:
+        tp = cfg.tool_path(t)
+        exists = tp != t
+        found[t] = {"available": exists, "path": tp if exists else None}
+
+    yosys_ver = ""
+    if found["yosys"]["available"]:
+        r = run_command([cfg.tool_path("yosys"), "-V"], timeout_sec=15, config=cfg)
+        yosys_ver = r.stdout.strip()
+
+    sby_ver = ""
+    if found["sby"]["available"]:
+        r = run_command([cfg.tool_path("sby"), "--version"], timeout_sec=15, config=cfg)
+        sby_ver = r.stdout.strip()
+
+    result: dict[str, Any] = {
+        "oss_cad_dir": str(cfg.oss_cad_dir) if cfg.oss_cad_dir else None,
+        "slang_plugin_available": cfg.has_slang_plugin(),
+        "vendor_library": vendor_library(cfg),
+        "yosys_version": yosys_ver,
+        "sby_version": sby_ver,
+        "max_local_workers": cfg.max_local_workers,
+        "tools": found,
+    }
+    problems: list[str] = []
+    if cfg.oss_cad_dir is None:
+        problems.append(OSS_CAD_SETUP_HINT)
+    else:
+        missing = [t for t in ("yosys", "sby", "yosys-abc") if not found[t]["available"]]
+        if missing:
+            problems.append(f"Required tools missing from {cfg.oss_cad_dir}: {missing}. The suite looks incomplete.")
+        if not (found["bitwuzla"]["available"] or found["boolector"]["available"]):
+            problems.append("No SMT solver found (bitwuzla or boolector); fv_run_sby's default engine cannot run.")
+        if not cfg.has_slang_plugin():
+            problems.append(
+                "The yosys-slang plugin is not in this suite: frontend='auto' falls back to Yosys' native "
+                "SystemVerilog reader, which supports less of SystemVerilog-2012."
+            )
+    result["ready"] = cfg.oss_cad_dir is not None and all(found[t]["available"] for t in ("yosys", "sby", "yosys-abc"))
+    result["problems"] = problems
+    if check_remote:
+        result["remote"] = check_ssh_host(ssh_host=ssh_host, config=cfg)
+    return result
+
+
+@mcp.tool()
+def fv_list_models(category: Optional[str] = None) -> dict[str, Any]:
+    """
+    List the built-in formal models installed with this edition: stand-in models for vendor IP modules
+    and primitive libraries for netlist SEC. An edition may have none; the result then says so.
+    Optional category filter; the unfiltered result lists the categories that exist.
+    """
+    return list_models(category=category, config=DEFAULT_CONFIG)
+
+
+@mcp.tool()
+def fv_analyze_design(
+    files: list[str],
+    top: str,
+    frontend: str = "auto",
+    defines: Optional[list[str]] = None,
+    include_dirs: Optional[list[str]] = None,
+    params: Optional[dict[str, Any]] = None,
+    timeout_sec: int = 120,
+    aux_files: Optional[list[str]] = None,
+) -> dict[str, Any]:
+    """
+    Elaborate RTL + formal harness to inspect state complexity (FF/memory leaderboard),
+    inventory asserts/assumes/covers, detect missing/blackbox modules, and warn on
+    Yosys-vs-Synplify-vs-Questa silent semantic-divergence hazards.
+    aux_files (.mem/.hex/.dat ROM tables read by $readmemh/$readmemb) are staged into the
+    working directory without being passed to the HDL frontend.
+    """
+    return analyze_design(
+        files=files,
+        top=top,
+        frontend=frontend,
+        defines=defines,
+        include_dirs=include_dirs,
+        params=params,
+        aux_files=aux_files,
+        timeout_sec=timeout_sec,
+        config=DEFAULT_CONFIG,
+    )
+
+
+@_cancellable_tool
+def fv_run_sby(
+    sby_file: Optional[str] = None,
+    task: Optional[str] = None,
+    files: Optional[list[str]] = None,
+    top: Optional[str] = None,
+    mode: str = "bmc",
+    depth: int = 20,
+    engine: str = "smtbmc bitwuzla",
+    frontend: str = "auto",
+    defines: Optional[list[str]] = None,
+    include_dirs: Optional[list[str]] = None,
+    params: Optional[dict[str, Any]] = None,
+    aux_files: Optional[list[str]] = None,
+    probes: Optional[dict[str, str]] = None,
+    post_mem_probes: Optional[dict[str, str]] = None,
+    cutpoints: Optional[list[str]] = None,
+    async2sync: bool = False,
+    multiclock: bool = False,
+    expect: Optional[str] = None,
+    required_min_depth: Optional[int] = None,
+    timeout_sec: int = 300,
+    target: str = "local",
+    ssh_host: Optional[str] = None,
+    keep_traces: bool = True,
+    skip: Optional[int] = None,
+    extra_options: Optional[list[str]] = None,
+    log_lines: int = 30,
+    background: bool = False,
+) -> dict[str, Any]:
+    """
+    Run a SymbiYosys (SBY) job in an isolated workspace with reliable process-tree timeout.
+    Supports either an existing .sby file OR declarative files+top+aux_files+probes+cutpoints.
+    aux_files (.mem/.hex/.dat ROM tables) are staged into [files] without being passed to read_slang.
+    target='local' runs with the local OSS CAD Suite; target='testhost' offloads over SSH and cleans remote temp dirs.
+
+    Long runs: MCP clients abort a call that stays silent for about 30 minutes. For anything that
+    may exceed ~20 minutes pass background=True: the call returns a `job_id` immediately; poll it
+    with fv_job_status (which reports the BMC step reached so far) and stop it with fv_job_cancel.
+    The server executes simultaneous calls in parallel, but a client may send the calls of one
+    message one at a time; background jobs (up to max_local_workers) overlap regardless.
+    Cancelling a blocking call from the client kills its solver processes.
+
+    Reading the result: `status` is what the engines found. A task declared with `expect fail`
+    (a reachability check) ends with status="FAIL" when it SUCCEEDS; `expectation_met` and
+    `status_note` say whether the outcome is the one the task asked for. TIMEOUT / UNKNOWN /
+    CANCELLED are not passes.
+
+    skip=N (bmc/cover) skips assertion checks for the first N steps; extra_options adds raw lines
+    to the generated [options] section. keep_traces=False also disables VCD writing (`vcd off`).
+    log_tail is condensed to log_lines lines; non-PASS runs save the full log to `log_file`.
+    Probe wires named in probes/post_mem_probes are kept automatically (no `(* keep *)` needed);
+    undriven wires that are NOT bound are reported in `warnings`.
+    """
+    kwargs: dict[str, Any] = dict(
+        sby_file=sby_file,
+        task=task,
+        files=files,
+        top=top,
+        mode=mode,
+        depth=depth,
+        engine=engine,
+        frontend=frontend,
+        defines=defines,
+        include_dirs=include_dirs,
+        params=params,
+        aux_files=aux_files,
+        probes=probes,
+        post_mem_probes=post_mem_probes,
+        cutpoints=cutpoints,
+        async2sync=async2sync,
+        multiclock=multiclock,
+        expect=expect,
+        required_min_depth=required_min_depth,
+        timeout_sec=timeout_sec,
+        target=target,
+        ssh_host=ssh_host,
+        keep_traces=keep_traces,
+        skip=skip,
+        extra_options=extra_options,
+        log_lines=log_lines,
+        config=DEFAULT_CONFIG,
+    )
+    in_files = [*(files or []), *(aux_files or [])]
+    if sby_file:
+        in_files.append(sby_file)
+
+    def _run(control: Optional[RunControl] = None) -> dict[str, Any]:
+        res = run_sby(**kwargs, control=control)
+        res.update(DEFAULT_REGISTRY.record("fv_run_sby", result=res, input_files=in_files, config=DEFAULT_CONFIG))
+        return res
+
+    if background:
+        if target != "local":
+            raise ValueError("background=True is only supported for target='local'.")
+        return _start_job("fv_run_sby", _run, summary=f"{mode} depth={depth} top={top or sby_file}")
+
+    res = _run(CURRENT_CONTROL.get())
+    if timeout_sec > _CLIENT_SILENCE_LIMIT_SEC - 300:
+        res.setdefault("warnings", []).append(
+            f"timeout_sec={timeout_sec} is close to or above the ~{_CLIENT_SILENCE_LIMIT_SEC}s limit after which MCP "
+            "clients abort a silent call. Use background=True with fv_job_status for runs this long."
+        )
+    return res
+
+
+# ---------------------------------------------------------------------------------------------
+# Background jobs: start / poll / cancel long SBY runs without holding one MCP call open.
+# ---------------------------------------------------------------------------------------------
+_CLIENT_SILENCE_LIMIT_SEC = 1800
+_JOBS_LOCK = threading.Lock()
+_JOBS: dict[str, dict[str, Any]] = {}
+_JOB_SEQ = 0
+_JOB_POOL = concurrent.futures.ThreadPoolExecutor(
+    max_workers=max(1, int(DEFAULT_CONFIG.max_local_workers)), thread_name_prefix="fpv_job"
+)
+_MAX_FINISHED_JOBS = 32
+
+
+def _start_job(tool: str, fn: Any, *, summary: str) -> dict[str, Any]:
+    global _JOB_SEQ
+    control = RunControl()
+    with _JOBS_LOCK:
+        _JOB_SEQ += 1
+        job_id = f"job_{_JOB_SEQ:04d}"
+        finished = [j for j, rec in _JOBS.items() if rec["future"].done()]
+        for old in finished[: max(0, len(finished) - _MAX_FINISHED_JOBS)]:
+            _JOBS.pop(old, None)
+        _JOBS[job_id] = {
+            "tool": tool,
+            "summary": summary,
+            "control": control,
+            "started": time.monotonic(),
+            "future": _JOB_POOL.submit(fn, control),
+        }
+        queued = sum(1 for rec in _JOBS.values() if not rec["future"].done())
+    return {
+        "job_id": job_id,
+        "state": "RUNNING",
+        "summary": summary,
+        "active_jobs": queued,
+        "max_parallel_jobs": DEFAULT_CONFIG.max_local_workers,
+        "next": "Poll with fv_job_status(job_id, wait_sec=...) or stop with fv_job_cancel(job_id).",
+    }
+
+
+def _job_progress(control: RunControl) -> dict[str, Any]:
+    """Read SBY's own live logfile from the job's working directory."""
+    wd = control.workdir
+    if wd is None or not wd.exists():
+        return {"progress": "not started yet (queued or staging files)"}
+    logs = sorted(wd.rglob("logfile.txt"), key=lambda p: p.stat().st_mtime if p.exists() else 0)
+    if not logs:
+        return {"progress": "elaborating (no SBY log yet)"}
+    try:
+        text = logs[-1].read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {"progress": "log temporarily unreadable"}
+    parsed = _parse_sby_output(text)
+    return {
+        "max_bmc_step": parsed["max_bmc_step"],
+        "max_pdr_frame": parsed["max_pdr_frame"],
+        "max_induct_step": parsed["max_induct_step"],
+        "covers_reached": len(parsed["covers_reached"]),
+        "failed_assertions": parsed["failed_assertions"],
+        "log_tail": condense_sby_log(text, 6),
+    }
+
+
+@mcp.tool()
+def fv_job_status(job_id: Optional[str] = None, wait_sec: int = 0) -> dict[str, Any]:
+    """
+    Poll a background job started with fv_run_sby(background=True).
+    While running it returns state='RUNNING' with the deepest BMC step / PDR frame reached so far;
+    once finished it returns state='DONE' plus the complete fv_run_sby result under `result`.
+    wait_sec (max 900) blocks up to that long for completion, so one call can replace many polls.
+    Omit job_id to list all jobs of this server session.
+    """
+    if job_id is None:
+        with _JOBS_LOCK:
+            items = list(_JOBS.items())
+        return {
+            "jobs": [
+                {
+                    "job_id": j,
+                    "tool": rec["tool"],
+                    "summary": rec["summary"],
+                    "state": "DONE" if rec["future"].done() else "RUNNING",
+                    "elapsed_sec": round(time.monotonic() - rec["started"], 1),
+                }
+                for j, rec in items
+            ]
+        }
+    with _JOBS_LOCK:
+        rec = _JOBS.get(job_id)
+    if rec is None:
+        return {"ok": False, "error": f"Unknown job_id '{job_id}' (jobs do not survive an MCP server restart)."}
+    fut: concurrent.futures.Future[dict[str, Any]] = rec["future"]
+    if not fut.done() and wait_sec > 0:
+        try:
+            fut.result(timeout=min(int(wait_sec), 900))
+        except concurrent.futures.TimeoutError:
+            pass
+        except Exception:
+            pass
+    if not fut.done():
+        return {
+            "job_id": job_id,
+            "state": "RUNNING",
+            "summary": rec["summary"],
+            "elapsed_sec": round(time.monotonic() - rec["started"], 1),
+            **_job_progress(rec["control"]),
+        }
+    exc = fut.exception()
+    if exc is not None:
+        return {"job_id": job_id, "state": "DONE", "ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    return {"job_id": job_id, "state": "DONE", "summary": rec["summary"], "result": fut.result()}
+
+
+@mcp.tool()
+def fv_job_cancel(job_id: str) -> dict[str, Any]:
+    """
+    Cancel a background job: kills its whole process tree (sby, yosys-smtbmc, solvers).
+    The job then finishes with status='CANCELLED'; fv_job_status still returns the step it reached.
+    """
+    with _JOBS_LOCK:
+        rec = _JOBS.get(job_id)
+    if rec is None:
+        return {"ok": False, "error": f"Unknown job_id '{job_id}'."}
+    if rec["future"].done():
+        return {"ok": True, "job_id": job_id, "state": "DONE", "note": "Job had already finished."}
+    progress = _job_progress(rec["control"])
+    rec["control"].cancel()
+    try:
+        rec["future"].result(timeout=30)
+    except Exception:
+        pass
+    return {
+        "ok": True,
+        "job_id": job_id,
+        "state": "DONE" if rec["future"].done() else "CANCELLING",
+        "progress_at_cancel": {k: v for k, v in progress.items() if k != "log_tail"},
+    }
+
+
+@mcp.tool()
+def fv_prove_per_property(
+    files: list[str],
+    top: str,
+    frontend: str = "auto",
+    defines: Optional[list[str]] = None,
+    include_dirs: Optional[list[str]] = None,
+    params: Optional[dict[str, Any]] = None,
+    aux_files: Optional[list[str]] = None,
+    probes: Optional[dict[str, str]] = None,
+    post_mem_probes: Optional[dict[str, str]] = None,
+    cutpoints: Optional[list[str]] = None,
+    async2sync: bool = False,
+    per_property_timeout_sec: int = 120,
+    max_workers: Optional[int] = None,
+    property_indices: Optional[list[int]] = None,
+    fallback_engines: Optional[list[str]] = None,
+) -> dict[str, Any]:
+    """
+    Elaborate ONCE into a folded AIGER (+ optional BTOR) model, then prove every assertion independently
+    in parallel using ABC (`cone -O k -R 1; scleanup; pdr`).
+    For any assertion that returns UNDECIDED or TIMEOUT, automatically retries that single assertion via
+    `fallback_engines` (default when omitted: `["abc dprove", "pono ic3bits"]`; pass `[]` to disable).
+    Each result has `property` (the label, or a generated name such as `$18` for an unlabelled
+    assertion) and `src` (`file:line`). `src` is null only when the frontend recorded no location:
+    slang does this for assertions produced by a macro; use frontend="yosys_sv" to locate those.
+    """
+    fb = ("abc dprove", "pono ic3bits") if fallback_engines is None else fallback_engines
+    res = prove_per_property(
+        files=files,
+        top=top,
+        frontend=frontend,
+        defines=defines,
+        include_dirs=include_dirs,
+        params=params,
+        aux_files=aux_files,
+        probes=probes,
+        post_mem_probes=post_mem_probes,
+        cutpoints=cutpoints,
+        async2sync=async2sync,
+        per_property_timeout_sec=per_property_timeout_sec,
+        max_workers=max_workers,
+        property_indices=property_indices,
+        fallback_engines=fb,
+        config=DEFAULT_CONFIG,
+    )
+    res.update(
+        DEFAULT_REGISTRY.record(
+            "fv_prove_per_property",
+            result=res,
+            input_files=[*files, *(aux_files or [])],
+            config=DEFAULT_CONFIG,
+        )
+    )
+    return res
+
+
+@mcp.tool()
+def fv_inspect_cex(
+    vcd_path: str,
+    signals: Optional[list[str]] = None,
+    max_signals: int = 20,
+    max_steps: int = 60,
+    only_changing_signals: bool = False,
+    start_step: Optional[int] = None,
+    end_step: Optional[int] = None,
+    changes_only: bool = True,
+    include_witness: bool = False,
+    aliases: Optional[dict[str, str]] = None,
+) -> dict[str, Any]:
+    """
+    Parse an SBY counterexample VCD (trace.vcd or trace_induct.vcd) into a compact Markdown table
+    with step-0 and final-step state summaries and induction-vs-BMC triage guidance.
+
+    One row per clock cycle (SBY's half-cycle clock-low rows are dropped). Columns follow the order
+    of `signals`; every pattern you list is shown (max_signals only caps the default selection) and
+    patterns that match nothing are reported in `unmatched_patterns`. A pattern is tried as an exact
+    name / hierarchical suffix first and only then as a regex. Solver-internal `_witness_` signals
+    are hidden unless include_witness=True. changes_only=True omits rows identical to the previous
+    one. Use start_step/end_step to zoom into a window when `omitted_steps` is reported, and
+    aliases={"pattern": "short_name"} to rename columns.
+    """
+    return inspect_cex(
+        vcd_path=vcd_path,
+        signals=signals,
+        max_signals=max_signals,
+        max_steps=max_steps,
+        only_changing_signals=only_changing_signals,
+        start_step=start_step,
+        end_step=end_step,
+        changes_only=changes_only,
+        include_witness=include_witness,
+        aliases=aliases,
+    )
+
+
+@_cancellable_tool
+def fv_run_sec_rtl(
+    gold_files: list[str],
+    gate_files: list[str],
+    top_module: str,
+    method: str = "auto",
+    frontend: str = "auto",
+    params: Optional[dict[str, Any]] = None,
+    defines: Optional[list[str]] = None,
+    include_dirs: Optional[list[str]] = None,
+    ignore_ports: Optional[list[str]] = None,
+    miter_file: Optional[str] = None,
+    miter_top: Optional[str] = None,
+    gold_module_name: Optional[str] = None,
+    gate_module_name: Optional[str] = None,
+    clock_signals: Optional[list[str]] = None,
+    reset_signal: Optional[str] = None,
+    reset_signals: Optional[list[str]] = None,
+    reset_active_low: Optional[bool] = None,
+    reset_cycles: int = 1,
+    warmup_cycles: int = 0,
+    valid_qualified_outputs: Optional[dict[str, list[str]]] = None,
+    keep_traces: bool = True,
+    seq_depth: int = 4,
+    induct_steps: int = 10,
+    timeout_sec: int = 300,
+) -> dict[str, Any]:
+    """
+    Run RTL-vs-RTL Sequential Equivalence Checking (SEC).
+    method='auto' (default) directly runs a reset/warmup-aware miter + ABC `dprove` proof
+    (supporting multi-clock, multi-reset, and valid-qualified outputs without relying on signal names);
+    pass method='equiv' explicitly to opt in to Yosys structural `equiv_induct`, or
+    use 'miter_dprove' with a custom miter for latency-shifted edits.
+    When keep_traces=True and NOT_EQUIVALENT, automatically dumps a readable CEX VCD for fv_inspect_cex.
+    """
+    res = run_sec_rtl(
+        gold_files=gold_files,
+        gate_files=gate_files,
+        top_module=top_module,
+        method=method,
+        frontend=frontend,
+        params=params,
+        defines=defines,
+        include_dirs=include_dirs,
+        ignore_ports=ignore_ports,
+        miter_file=miter_file,
+        miter_top=miter_top,
+        gold_module_name=gold_module_name,
+        gate_module_name=gate_module_name,
+        clock_signals=clock_signals,
+        reset_signal=reset_signal,
+        reset_signals=reset_signals,
+        reset_active_low=reset_active_low,
+        reset_cycles=reset_cycles,
+        warmup_cycles=warmup_cycles,
+        valid_qualified_outputs=valid_qualified_outputs,
+        keep_traces=keep_traces,
+        seq_depth=seq_depth,
+        induct_steps=induct_steps,
+        timeout_sec=timeout_sec,
+        config=DEFAULT_CONFIG,
+    )
+    in_files = [*gold_files, *gate_files]
+    if miter_file:
+        in_files.append(miter_file)
+    res.update(DEFAULT_REGISTRY.record("fv_run_sec_rtl", result=res, input_files=in_files, config=DEFAULT_CONFIG))
+    return res
+
+
+@_cancellable_tool
+def fv_run_sec_netlist(
+    rtl_files: list[str],
+    synplify_vm_file: str,
+    top_module: str,
+    extra_prim_files: Optional[list[str]] = None,
+    shared_stub_files: Optional[list[str]] = None,
+    use_builtin_prims: bool = True,
+    method: str = "auto",
+    miter_file: Optional[str] = None,
+    miter_top: Optional[str] = None,
+    gold_module_name: Optional[str] = None,
+    gate_module_name: Optional[str] = None,
+    frontend: str = "auto",
+    params: Optional[dict[str, Any]] = None,
+    defines: Optional[list[str]] = None,
+    include_dirs: Optional[list[str]] = None,
+    ignore_ports: Optional[list[str]] = None,
+    clock_signals: Optional[list[str]] = None,
+    reset_signal: Optional[str] = None,
+    reset_signals: Optional[list[str]] = None,
+    reset_active_low: Optional[bool] = None,
+    reset_cycles: int = 1,
+    warmup_cycles: int = 0,
+    valid_qualified_outputs: Optional[dict[str, list[str]]] = None,
+    keep_traces: bool = True,
+    seq_depth: int = 4,
+    induct_steps: int = 10,
+    timeout_sec: int = 300,
+) -> dict[str, Any]:
+    """
+    Run RTL-vs-Synplify (.vm) netlist SEC.
+    Automatically audits netlist primitives against the built-in primitive models (when this edition
+    has them, see fv_list_models) plus `extra_prim_files`, converts Synplify INIT*/INJECT
+    string attributes (prep_vm), parses the .vm gate netlist via Yosys native Verilog (never read_slang),
+    and proves sequential equivalence. Pass `extra_prim_files` for gate-only primitive models or
+    `shared_stub_files` to inject a shared hard-macro/IP boundary stub into BOTH gold and gate.
+    """
+    res = run_sec_netlist(
+        rtl_files=rtl_files,
+        synplify_vm_file=synplify_vm_file,
+        top_module=top_module,
+        extra_prim_files=extra_prim_files,
+        shared_stub_files=shared_stub_files,
+        use_builtin_prims=use_builtin_prims,
+        method=method,
+        miter_file=miter_file,
+        miter_top=miter_top,
+        gold_module_name=gold_module_name,
+        gate_module_name=gate_module_name,
+        frontend=frontend,
+        params=params,
+        defines=defines,
+        include_dirs=include_dirs,
+        ignore_ports=ignore_ports,
+        clock_signals=clock_signals,
+        reset_signal=reset_signal,
+        reset_signals=reset_signals,
+        reset_active_low=reset_active_low,
+        reset_cycles=reset_cycles,
+        warmup_cycles=warmup_cycles,
+        valid_qualified_outputs=valid_qualified_outputs,
+        keep_traces=keep_traces,
+        seq_depth=seq_depth,
+        induct_steps=induct_steps,
+        timeout_sec=timeout_sec,
+        config=DEFAULT_CONFIG,
+    )
+    in_files = [*rtl_files, synplify_vm_file, *(extra_prim_files or []), *(shared_stub_files or [])]
+    if miter_file:
+        in_files.append(miter_file)
+    res.update(DEFAULT_REGISTRY.record("fv_run_sec_netlist", result=res, input_files=in_files, config=DEFAULT_CONFIG))
+    return res
+
+
+@mcp.tool()
+def fv_check_mutation(
+    files: list[str],
+    top: str,
+    strategy: str = "targeted",
+    mutations: Optional[list[dict[str, Any]]] = None,
+    target_module: Optional[str] = None,
+    num_mutations: int = 20,
+    seed: int = 1,
+    mode: str = "bmc",
+    depth: int = 20,
+    engine: str = "smtbmc bitwuzla",
+    frontend: str = "auto",
+    defines: Optional[list[str]] = None,
+    include_dirs: Optional[list[str]] = None,
+    params: Optional[dict[str, Any]] = None,
+    aux_files: Optional[list[str]] = None,
+    probes: Optional[dict[str, str]] = None,
+    post_mem_probes: Optional[dict[str, str]] = None,
+    cutpoints: Optional[list[str]] = None,
+    async2sync: bool = False,
+    multiclock: bool = False,
+    timeout_sec: int = 120,
+) -> dict[str, Any]:
+    """
+    Mutation quality gate to expose vacuous or overly weak formal properties.
+      - strategy='targeted': inject explicit mutations (`mutations` list) and assert every one FAILs.
+      - strategy='random': sample `num_mutations` Yosys mutations on `target_module` and report detection rate
+        plus source lines of escaped mutants.
+    """
+    if strategy == "targeted":
+        if not mutations:
+            raise ValueError("strategy='targeted' requires a non-empty `mutations` list.")
+        res = check_targeted_mutations(
+            files=files,
+            top=top,
+            mutations=mutations,
+            mode=mode,
+            depth=depth,
+            engine=engine,
+            frontend=frontend,
+            defines=defines,
+            include_dirs=include_dirs,
+            params=params,
+            aux_files=aux_files,
+            probes=probes,
+            post_mem_probes=post_mem_probes,
+            cutpoints=cutpoints,
+            async2sync=async2sync,
+            multiclock=multiclock,
+            timeout_sec=timeout_sec,
+            config=DEFAULT_CONFIG,
+        )
+        res.update(
+            DEFAULT_REGISTRY.record(
+                "fv_check_mutation",
+                result=res,
+                input_files=[*files, *(aux_files or [])],
+                config=DEFAULT_CONFIG,
+            )
+        )
+        return res
+    if strategy == "random":
+        if not target_module:
+            raise ValueError("strategy='random' requires `target_module`.")
+        res = check_mutation_coverage(
+            files=files,
+            top=top,
+            target_module=target_module,
+            num_mutations=num_mutations,
+            seed=seed,
+            bmc_depth=depth,
+            frontend=frontend,
+            defines=defines,
+            include_dirs=include_dirs,
+            params=params,
+            aux_files=aux_files,
+            probes=probes,
+            post_mem_probes=post_mem_probes,
+            cutpoints=cutpoints,
+            per_mutant_timeout_sec=min(timeout_sec, 60),
+            config=DEFAULT_CONFIG,
+        )
+        res.update(
+            DEFAULT_REGISTRY.record(
+                "fv_check_mutation",
+                result=res,
+                input_files=[*files, *(aux_files or [])],
+                config=DEFAULT_CONFIG,
+            )
+        )
+        return res
+    raise ValueError(f"Unsupported strategy: {strategy}. Use 'targeted' or 'random'.")
+
+
+@mcp.tool()
+def fv_export_yosys_netlist(
+    files: list[str],
+    top: str,
+    output_path: str,
+    frontend: str = "auto",
+    defines: Optional[list[str]] = None,
+    include_dirs: Optional[list[str]] = None,
+    params: Optional[dict[str, Any]] = None,
+    splitnets: bool = False,
+    formal: bool = False,
+    timeout_sec: int = 180,
+) -> dict[str, Any]:
+    """
+    Export Yosys-interpreted Verilog netlist for QuestaSim semantic-bridging simulation.
+    Set splitnets=True when exporting for EBMC to work around bit-wise vector assignment bugs.
+    """
+    return export_yosys_netlist(
+        files=files,
+        top=top,
+        output_path=output_path,
+        frontend=frontend,
+        defines=defines,
+        include_dirs=include_dirs,
+        params=params,
+        splitnets=splitnets,
+        formal=formal,
+        timeout_sec=timeout_sec,
+        config=DEFAULT_CONFIG,
+    )
+
+
+@mcp.tool()
+def fv_generate_report(
+    module_name: str,
+    frontend: str,
+    proof_type: str,
+    bridging_status: str,
+    parameters_used: dict[str, Any],
+    production_extrapolation: str,
+    assumptions: list[str],
+    results_table: Optional[list[dict[str, Any]]] = None,
+    run_ids: Optional[list[str]] = None,
+    property_sources: Optional[dict[str, str]] = None,
+    cover_max_step: Optional[int] = None,
+    mutation_summary: Optional[str] = None,
+    cutpoints: Optional[list[str]] = None,
+    formal_models: Optional[list[str]] = None,
+    evidence_dir: Optional[str] = None,
+    cleanup_temp_traces: bool = False,
+) -> dict[str, Any]:
+    """
+    Generate a standardized Formal Verification Sign-off Markdown report.
+    Pass `run_ids` (returned by fv_run_sby / fv_prove_per_property / fv_run_sec_* / fv_check_mutation)
+    so the results table, input file SHA-256 hashes, cover depth, and mutation summary are filled in
+    by the server from its own records of those runs instead of being typed by the caller.
+    Limits of that binding: the records live only in this server process (gone after a restart, so
+    the report cannot be re-checked later), the returned Markdown is plain text that can be edited
+    afterwards, and only the runs you list appear — list EVERY run on the same inputs, including
+    failed ones. It makes an honest report easy; it does not make a dishonest one impossible.
+    Pass `property_sources` (e.g. `{"a_no_overflow": "spec:FIFO-REQ-01", "h_cnt_bound": "impl"}`)
+    to separately track specification-anchored vs implementation-derived properties.
+    Pass `evidence_dir` ONLY if you explicitly want to archive JSON snapshots & traces to disk
+    (default None leaves zero local log files). `cleanup_temp_traces` defaults to False so report
+    generation never silently deletes counterexample evidence.
+    """
+    today = datetime.date.today().isoformat()
+    verified_binding = False
+    reg_summary: Optional[dict[str, Any]] = None
+    exported_evidence: Optional[dict[str, Any]] = None
+
+    if run_ids:
+        reg_summary = DEFAULT_REGISTRY.summarize_for_report(run_ids)
+        verified_binding = True
+        if evidence_dir:
+            exported_evidence = DEFAULT_REGISTRY.export_evidence(run_ids, evidence_dir)
+
+    cleaned = cleanup_all_retained() if cleanup_temp_traces else 0
+
+    eff_frontend = ", ".join(reg_summary["frontends"]) if (reg_summary and reg_summary["frontends"]) else frontend
+    eff_cover_max = (
+        reg_summary["max_cover_step"]
+        if (reg_summary and reg_summary["max_cover_step"] is not None)
+        else cover_max_step
+    )
+    eff_mutation = (
+        reg_summary["mutation_summary"]
+        if (reg_summary and reg_summary["mutation_summary"])
+        else mutation_summary
+    )
+
+    spec_count = 0
+    impl_count = 0
+    for src_tag in (property_sources or {}).values():
+        if str(src_tag).strip().lower().startswith("spec"):
+            spec_count += 1
+        else:
+            impl_count += 1
+
+    lines = [
+        f"# Formal Verification Sign-off Report: `{module_name}`",
+        "",
+        (
+            f"> **Evidence Provenance**: results table filled in by the MCP server from its records of "
+            f"`run_ids={run_ids}`. Those records exist only in the server session that produced this report "
+            "and only the listed runs are shown; to re-check a result, re-run the tool on the hashed inputs."
+            if verified_binding
+            else "> **Evidence Provenance**: UNVERIFIED MANUAL SUMMARY (no `run_ids` supplied — tool verdicts were authored manually and are NOT bound to actual runs!)"
+        ),
+        "",
+        f"- **Date**: {today}",
+        f"- **Frontend**: `{eff_frontend}`",
+        f"- **Proof Type**: {proof_type}",
+        f"- **Bridging Status**: {bridging_status}",
+        f"- **Max Cover Step**: {eff_cover_max if eff_cover_max is not None else 'N/A (WARNING: verify non-vacuity!)'}",
+        f"- **Mutation Check**: {eff_mutation or 'Not recorded (WARNING: verify assertion strength!)'}",
+    ]
+    if property_sources:
+        lines.append(
+            f"- **Property Provenance Breakdown**: {spec_count} specification-anchored (`spec:*`), "
+            f"{impl_count} implementation/helper (`impl`)"
+        )
+    if reg_summary and reg_summary["input_hashes"]:
+        hash_str = ", ".join(f"`{k}`=`{v}`" for k, v in sorted(reg_summary["input_hashes"].items()))
+        lines.append(f"- **Input File SHA-256 (16-hex)**: {hash_str}")
+    if exported_evidence:
+        lines.append(f"- **Exported Evidence Archive**: `{exported_evidence['manifest']}`")
+
+    lines.extend(
+        [
+            "",
+            "## 1. Parameters & Extrapolation to Production",
+            f"- **Verified Parameters**: `{parameters_used}`",
+            f"- **Extrapolation Argument**: {production_extrapolation}",
+            "",
+            "## 2. Assumptions, Cutpoints & Stand-in Models",
+            "- **Assumptions**:",
+        ]
+    )
+    for a in assumptions or ["(none)"]:
+        lines.append(f"  - {a}")
+    lines.append("- **Cutpoints**:")
+    for c in cutpoints or ["(none)"]:
+        lines.append(f"  - `{c}`")
+    lines.append("- **Stand-in Formal Models (IP / memory / FIFO)**:")
+    for m in formal_models or ["(none)"]:
+        lines.append(f"  - `{m}`")
+
+    if verified_binding and reg_summary is not None:
+        lines.extend(
+            [
+                "",
+                "## 3. Proof & Check Results (from the server's run records)",
+                "",
+                "| Run ID | Property / Task | Source (`spec`/`impl`) | Mode / Engine | Verdict | Depth / Time |",
+                "|---|---|---|---|---|---|",
+            ]
+        )
+        ps = property_sources or {}
+        for row in reg_summary["rows"]:
+            pname = str(row.get("name", "-"))
+            src_label = ps.get(pname) or ps.get(pname.split(".")[-1]) or "unspecified"
+            # An unlabelled assertion has a generated name; show where it is in the source instead.
+            if pname.startswith("$") and row.get("src"):
+                pname = f"{pname} @ {row['src']}"
+            lines.append(
+                f"| `{row.get('run_id', '-')}` | {pname} | `{src_label}` | "
+                f"{row.get('mode', '-')} | **{row.get('status', '-')}** | {row.get('depth_or_time', '-')} |"
+            )
+    else:
+        lines.extend(
+            [
+                "",
+                "## 3. Proof Results (Manual / Unbound)",
+                "",
+                "| Property / Task | Source (`spec`/`impl`) | Mode / Engine | Depth / Frame | Verdict | Time (s) |",
+                "|---|---|---|---|---|---:|",
+            ]
+        )
+        ps = property_sources or {}
+        for row in results_table or []:
+            pname = str(row.get("name", "-"))
+            src_label = row.get("spec_ref") or ps.get(pname) or "unspecified"
+            lines.append(
+                f"| {pname} | `{src_label}` | {row.get('engine', '-')} | "
+                f"{row.get('depth', '-')} | **{row.get('verdict', '-')}** | {row.get('elapsed_sec', '-')} |"
+            )
+
+    return {
+        "ok": True,
+        "verified_from_registry": verified_binding,
+        "bound_run_ids": list(run_ids or []),
+        "input_hashes": reg_summary["input_hashes"] if reg_summary else {},
+        "exported_evidence": exported_evidence,
+        "cleaned_temp_dirs": cleaned,
+        "report_markdown": "\n".join(lines) + "\n",
+    }
+
+
+def main() -> None:
+    import argparse
+    import sys
+
+    from . import __version__
+
+    parser = argparse.ArgumentParser(
+        prog="fpv-mcp",
+        description="AI4FPV: Deterministic RTL Formal Verification MCP Server (stdio transport).",
+    )
+    parser.add_argument("--version", action="version", version=f"fpv-mcp {__version__}")
+    parser.parse_args(sys.argv[1:])
+    mcp.run()
+
+
+if __name__ == "__main__":
+    main()

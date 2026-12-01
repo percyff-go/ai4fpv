@@ -1,0 +1,42 @@
+# Sign-off Gates & Report
+
+Run these three gates, in this order, before calling a block formally verified.
+
+## 1. Mutation Sanity Gate (are the assertions able to fail?)
+
+- **Targeted (required):** `fv_check_mutation(strategy="targeted", mutations=[{"name": "...", "file": "...", "find": "...", "replace": "...", "expected_assertion": "..."}], ...)` with deliberate bugs. Pass the same `probes` / `cutpoints` / `aux_files` / `params` the proof used. The un-mutated baseline must pass (enforced; `BASELINE_FAILED` otherwise). Confirm every mutant is `CAUGHT`.
+  - Always give `expected_assertion`. Without it, *any* failing assertion counts as caught, which hides the case where the intended assertion is too weak and an unrelated one fires.
+- **Random (for control-heavy or high-criticality blocks):** `fv_check_mutation(strategy="random", target_module=..., num_mutations=20, depth=...)`, then read `escaped_by_source`.
+  - Set `depth` above the block's `max_cover_step`. The default of 20 is too shallow for a design that needs dozens of cycles to reach its interesting states: mutants in that logic escape simply because BMC never gets there.
+  - Escapes clustered in a datapath that no assertion reads are a statement about property scope, not about the mutation run. Either add properties or record the datapath as out of scope.
+- A harness with no active assertions returns `NO_ACTIVE_ASSERTIONS`; a tautological assertion shows up as a 0% detection rate.
+
+## 2. Semantic Bridging (does the proof say anything about the hardware?)
+
+A proof holds for Yosys's reading of the RTL. Record which of these closed the gap (details in `sec_and_bridging.md` §2):
+
+- **Option A** — RTL proved equivalent to the Synplify `.vm` netlist with `fv_run_sec_netlist`.
+- **Option B** — the Yosys netlist from `fv_export_yosys_netlist` passes the existing simulation testbench.
+- **Neither** — say so explicitly: "No hardware bridge; pre-synthesis check only."
+
+## 3. Report (`fv_generate_report`)
+
+```
+fv_generate_report(module_name=..., run_ids=[...], property_sources={...}, frontend=..., proof_type=...,
+                   bridging_status=..., parameters_used={...}, production_extrapolation="...", assumptions=[...])
+```
+
+- **`run_ids`**: the server fills the results table, input hashes, cover depth and mutation summary from its own records of those runs, so you cannot mistype a verdict. Without `run_ids` the report is marked as an unverified manual summary.
+- **List every run made on the same inputs, including the failed and timed-out ones.** The tool shows only what you list.
+- **What the binding is worth.** The records live in the current server process and vanish when it restarts; the report is editable Markdown. It keeps an honest report consistent with what the tools returned. It is not tamper-evident, and the report cannot be re-checked later except by re-running the tools on the hashed inputs. Say this if asked how far the report can be trusted.
+- **`property_sources`** (`{"a_no_overflow": "spec:FIFO-REQ-01", "h_cnt_bound": "impl"}`) separates requirements from helper invariants. It is your own labelling: it makes the split visible, it does not prove a property came from the specification. When a written specification exists, write the `spec:` properties from it before reading the RTL internals.
+- **`production_extrapolation`**: for every scaled parameter, cutpoint and stand-in model, state why the result carries over to the production configuration and what does not carry over (for example the exact latency of a counter that was shortened).
+- **`assumptions`**: every `assume` in the harness, each with the environment guarantee that justifies it.
+- **`evidence_dir`**: pass it only when the user wants the run records and traces archived on disk. Leave `cleanup_temp_traces=False` while reports are being generated.
+
+## Reading results correctly in a report
+
+- `expect fail` tasks (reachability checks) end with `status="FAIL"` when they succeed; the report shows them as `FAIL (expected: fail)`. `PASS (UNEXPECTED: ...)` means the scenario was **not** reached.
+- `TIMEOUT`, `UNKNOWN`, `UNDECIDED` and `CANCELLED` are not passes. A per-property run with `all_proved=False` is a partial result: list which properties remain open.
+- A bounded `PASS` (BMC, or the deadlock stall counter) covers only the stated depth. Give the depth.
+- An unlabelled assertion appears under a generated name with its `file:line`. Label assertions in new harnesses so reports read well: `a_no_overflow: assert (...)`.

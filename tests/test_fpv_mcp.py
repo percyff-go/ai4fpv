@@ -1,0 +1,1297 @@
+"""End-to-end local verification suite for AI4FPV against the local OSS CAD Suite (no SSH calls)."""
+
+from __future__ import annotations
+
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+
+from fpv_mcp.runner import cleanup_all_retained
+from fpv_mcp.server import (
+    fv_analyze_design,
+    fv_check_mutation,
+    fv_env_check,
+    fv_export_yosys_netlist,
+    fv_generate_report,
+    fv_inspect_cex,
+    fv_list_models,
+    fv_prove_per_property,
+    fv_run_sby,
+    fv_run_sec_netlist,
+    fv_run_sec_rtl,
+    mcp,
+)
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEMO_DIR = REPO_ROOT / "examples" / "demo_fifo"
+SYNC_FIFO = str(DEMO_DIR / "sync_fifo.sv")
+SYNC_FIFO_REF = str(DEMO_DIR / "sync_fifo_refactored.sv")
+FV_SYNC_FIFO = str(DEMO_DIR / "fv_sync_fifo.sv")
+
+
+class TestAI4FPVLocalE2E(unittest.TestCase):
+    @classmethod
+    def tearDownClass(cls) -> None:
+        # Ensure zero leftover temp logs/traces on local PC
+        cleanup_all_retained()
+
+    def test_01_env_and_models_and_mcp_registration(self) -> None:
+        env = fv_env_check(check_remote=False)
+        self.assertIsNotNone(env["oss_cad_dir"])
+        self.assertTrue(env["tools"]["yosys"]["available"])
+        self.assertTrue(env["tools"]["sby"]["available"])
+        self.assertTrue(env["tools"]["yosys-abc"]["available"])
+        self.assertNotIn("remote", env)
+
+        models = fv_list_models()
+        for m in models["models"]:
+            self.assertTrue(Path(m["path"]).exists(), f"Listed model file does not exist: {m['path']}")
+        # Built-in models are an optional add-on; with none installed the tool must say so.
+        if models["count"] == 0:
+            self.assertIn("extra_prim_files", models["note"])
+
+        # Verify MCP server registered all 13 tools
+        tools = list(mcp._tool_manager.list_tools())
+        tool_names = {t.name for t in tools}
+        expected = {
+            "fv_env_check",
+            "fv_list_models",
+            "fv_analyze_design",
+            "fv_run_sby",
+            "fv_prove_per_property",
+            "fv_inspect_cex",
+            "fv_run_sec_rtl",
+            "fv_run_sec_netlist",
+            "fv_check_mutation",
+            "fv_export_yosys_netlist",
+            "fv_generate_report",
+            "fv_job_status",
+            "fv_job_cancel",
+        }
+        self.assertTrue(expected.issubset(tool_names), f"Missing tools: {expected - tool_names}")
+
+    def test_02_analyze_design(self) -> None:
+        res = fv_analyze_design(files=[SYNC_FIFO, FV_SYNC_FIFO], top="fv_sync_fifo")
+        self.assertTrue(res["ok"], f"analyze failed: {res}")
+        self.assertGreater(res["total_ff_bits"], 0)
+        self.assertGreaterEqual(res["formal_checks"]["assert_count"], 5)
+        self.assertGreaterEqual(res["formal_checks"]["cover_count"], 3)
+
+    def test_03_sby_cover_and_bmc_and_cex_inspect(self) -> None:
+        # 1. Cover must pass and reach witness steps (uses default smtbmc bitwuzla engine)
+        cov = fv_run_sby(
+            files=[SYNC_FIFO, FV_SYNC_FIFO],
+            top="fv_sync_fifo",
+            mode="cover",
+            depth=15,
+            keep_traces=False,
+        )
+        self.assertEqual(cov["status"], "PASS", f"cover failed: {cov}")
+        self.assertEqual(cov["engine"], "smtbmc bitwuzla")
+        self.assertIsNotNone(cov["max_cover_step"])
+        self.assertGreaterEqual(cov["max_cover_step"], 4)
+
+        # 1b. Verify fallback from bitwuzla -> boolector when bitwuzla is absent locally
+        from fpv_mcp.config import FPVConfig
+        from fpv_mcp.sby_engine import generate_sby_text
+
+        class _NoBitwuzlaConfig(FPVConfig):
+            def has_tool(self, name: str) -> bool:
+                return name == "boolector"
+
+        fb_cfg = _NoBitwuzlaConfig()
+        self.assertEqual(fb_cfg.default_smt_solver(), "boolector")
+        self.assertEqual(fb_cfg.resolve_smt_engine("smtbmc bitwuzla"), "smtbmc boolector")
+        _, fb_sby = generate_sby_text([SYNC_FIFO, FV_SYNC_FIFO], top="fv_sync_fifo", config=fb_cfg)
+        self.assertIn("\n[engines]\nsmtbmc boolector\n", fb_sby)
+
+        # 2. BMC with insufficient depth triggers warning
+        bmc_short = fv_run_sby(
+            files=[SYNC_FIFO, FV_SYNC_FIFO],
+            top="fv_sync_fifo",
+            mode="bmc",
+            depth=3,
+            required_min_depth=cov["max_cover_step"],
+            keep_traces=False,
+        )
+        self.assertEqual(bmc_short["status"], "PASS")
+        self.assertTrue(
+            any("does not exceed required_min_depth" in w for w in bmc_short["warnings"]),
+            f"Expected depth warning, got: {bmc_short['warnings']}",
+        )
+
+        # 3. Deliberate bug produces CEX trace -> inspect with fv_inspect_cex
+        tmp = Path(tempfile.mkdtemp(prefix="ai4fpv_test_bug_"))
+        try:
+            buggy = tmp / "sync_fifo.sv"
+            src = Path(SYNC_FIFO).read_text(encoding="utf-8")
+            # Break full definition so overflow occurs
+            buggy.write_text(src.replace("cnt_q == DEPTH[ADDR_W:0]", "1'b0"), encoding="utf-8")
+            cex_run = fv_run_sby(
+                files=[str(buggy), FV_SYNC_FIFO],
+                top="fv_sync_fifo",
+                mode="bmc",
+                depth=10,
+                keep_traces=True,
+            )
+            self.assertEqual(cex_run["status"], "FAIL", f"Expected FAIL on buggy FIFO: {cex_run}")
+            self.assertGreater(len(cex_run["trace_files"]), 0)
+            cex_info = fv_inspect_cex(
+                vcd_path=cex_run["trace_files"][0],
+                signals=["rst_n", "wr_en", "full", "count"],
+            )
+            self.assertTrue(cex_info["ok"], f"inspect_cex failed: {cex_info}")
+            self.assertEqual(cex_info["trace_type"], "bmc_cex")
+            self.assertIn("| step |", cex_info["table_markdown"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_04_prove_per_property_abc_pdr(self) -> None:
+        res = fv_prove_per_property(
+            files=[SYNC_FIFO, FV_SYNC_FIFO],
+            top="fv_sync_fifo",
+            per_property_timeout_sec=60,
+        )
+        self.assertTrue(res["ok"], f"per-property prove failed: {res}")
+        self.assertGreaterEqual(res["summary"].get("PROVED", 0), 3)
+        self.assertEqual(res["summary"].get("DISPROVED", 0), 0)
+        self.assertEqual(res["summary"].get("TIMEOUT", 0), 0)
+
+    def test_05_sec_rtl_and_netlist(self) -> None:
+        # RTL vs refactored RTL (state re-encoded wrap-pointer FIFO -> auto escalates to auto_dprove)
+        sec_ok = fv_run_sec_rtl(
+            gold_files=[SYNC_FIFO],
+            gate_files=[SYNC_FIFO_REF],
+            top_module="sync_fifo",
+            method="auto",
+        )
+        self.assertTrue(sec_ok["ok"], f"SEC RTL-vs-RTL failed: {sec_ok}")
+        self.assertEqual(sec_ok["verdict"], "EQUIVALENT")
+        self.assertEqual(sec_ok["method"], "auto_dprove")
+
+        # Negative SEC test: corrupt refactored FIFO -> must report NOT_EQUIVALENT
+        tmp_neg = Path(tempfile.mkdtemp(prefix="ai4fpv_test_sec_neg_"))
+        try:
+            bad_ref = tmp_neg / "sync_fifo_refactored.sv"
+            bad_ref.write_text(
+                Path(SYNC_FIFO_REF).read_text(encoding="utf-8").replace(
+                    "wr_ptr_ext - rd_ptr_ext", "wr_ptr_ext + rd_ptr_ext"
+                ),
+                encoding="utf-8",
+            )
+            sec_neg = fv_run_sec_rtl(
+                gold_files=[SYNC_FIFO],
+                gate_files=[str(bad_ref)],
+                top_module="sync_fifo",
+                method="auto",
+            )
+            self.assertFalse(sec_neg["ok"], f"Expected SEC to fail on broken RTL: {sec_neg}")
+            self.assertEqual(sec_neg["verdict"], "NOT_EQUIVALENT")
+            self.assertEqual(sec_neg["method"], "auto_dprove")
+        finally:
+            shutil.rmtree(tmp_neg, ignore_errors=True)
+
+    def test_06_mutation_and_export_and_report(self) -> None:
+        # Targeted mutation must be CAUGHT
+        mut = fv_check_mutation(
+            files=[SYNC_FIFO, FV_SYNC_FIFO],
+            top="fv_sync_fifo",
+            strategy="targeted",
+            mutations=[
+                {
+                    "name": "drop_wr_full_guard",
+                    "file": "sync_fifo.sv",
+                    "find": "wire do_wr = wr_en && !full;",
+                    "replace": "wire do_wr = wr_en;",
+                }
+            ],
+            depth=12,
+            engine="smtbmc boolector",
+        )
+        self.assertTrue(mut["ok"], f"Targeted mutation failed: {mut}")
+        self.assertEqual(mut["caught"], 1)
+
+        # Random Yosys mutation coverage sample
+        mut_cov = fv_check_mutation(
+            files=[SYNC_FIFO, FV_SYNC_FIFO],
+            top="fv_sync_fifo",
+            strategy="random",
+            target_module="sync_fifo",
+            num_mutations=6,
+            depth=10,
+        )
+        self.assertTrue(mut_cov["ok"], f"Random mutation coverage failed: {mut_cov}")
+        self.assertGreater(mut_cov["caught"], 0)
+
+        # Export Yosys netlist (with splitnets=True for EBMC compatibility)
+        tmp = Path(tempfile.mkdtemp(prefix="ai4fpv_test_export_"))
+        try:
+            out_v = tmp / "sync_fifo_yosys.v"
+            exp = fv_export_yosys_netlist(
+                files=[SYNC_FIFO],
+                top="sync_fifo",
+                output_path=str(out_v),
+                splitnets=True,
+            )
+            self.assertTrue(exp["ok"], f"Export failed: {exp}")
+            self.assertTrue(out_v.exists())
+            self.assertGreater(out_v.stat().st_size, 100)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+        # Standardized sign-off report + cleanup
+        rep = fv_generate_report(
+            module_name="sync_fifo",
+            frontend="slang",
+            proof_type="Per-Property ABC PDR (Unbounded)",
+            bridging_status="Option C: slang + lint clean",
+            parameters_used={"DATA_W": 8, "DEPTH": 4},
+            production_extrapolation="DEPTH=4 exercises empty/partial/full/wrap-around.",
+            assumptions=["Reset active on cycle 0"],
+            results_table=[
+                {"name": "a_data_order", "engine": "abc pdr", "depth": "unbounded", "verdict": "PROVED", "elapsed_sec": 0.4}
+            ],
+            cover_max_step=5,
+            mutation_summary="1/1 targeted caught",
+            cleanup_temp_traces=True,
+        )
+        self.assertTrue(rep["ok"])
+        self.assertIn("# Formal Verification Sign-off Report: `sync_fifo`", rep["report_markdown"])
+
+    def test_07_qa_regressions(self) -> None:
+        from fpv_mcp.sec_engine import audit_netlist_primitives, prep_synplify_vm
+        from fpv_mcp.vcd_cex import inspect_cex
+        from fpv_mcp.yosys_utils import lint_semantic_divergence
+
+        # 1. prep_synplify_vm arbitrary hex-width INITVAL + escaped IDs in audit_netlist_primitives + INV
+        hex80 = "0123456789ABCDEF" * 5
+        vm_sample = (
+            'module \\top_escaped (input a, output y);\n'
+            '  wire n1;\n'
+            '  INV u_inv (.A(a), .Z(n1));\n'
+            f'  LUT4 #(.INITVAL_0F("0x{hex80}"), .INIT("0x55AA")) \\u_lut[0] (.A(n1), .Z(y));\n'
+            'endmodule\n'
+        )
+        converted, n_repl = prep_synplify_vm(vm_sample)
+        self.assertEqual(n_repl, 2)
+        self.assertIn(f".INITVAL_0F(320'h{hex80})", converted)
+        self.assertIn(".INIT(16'h55AA)", converted)
+
+        tmp = Path(tempfile.mkdtemp(prefix="ai4fpv_test_qa_"))
+        try:
+            vm_path = tmp / "escaped.vm"
+            vm_path.write_text(vm_sample, encoding="utf-8")
+            # A local two-cell library keeps this check independent of the optional models/ folder.
+            prim_path = tmp / "mini_prims.v"
+            prim_path.write_text(
+                "module INV (input A, output Z); assign Z = ~A; endmodule\n"
+                "module LUT4 (input A, B, C, D, output Z);\n"
+                "  parameter [15:0] INIT = 16'h0000; assign Z = INIT[{D, C, B, A}];\n"
+                "endmodule\n",
+                encoding="utf-8",
+            )
+            audit = audit_netlist_primitives(vm_path, [prim_path])
+            self.assertTrue(audit["ok"], f"Audit failed on escaped IDs / INV: {audit}")
+            self.assertIn("INV", audit["covered_by_libs"])
+
+            # 2. lint_semantic_divergence ignores /* ... */ block comments and catches unsized 'x
+            sv_lint = tmp / "lint_case.sv"
+            sv_lint.write_text(
+                "module m(input logic a, output logic [3:0] y);\n"
+                "  /* commented out: y = 4'bx; initial y = 0; */\n"
+                "  always_comb y = a ? 4'd1 : 'x;\n"
+                "endmodule\n",
+                encoding="utf-8",
+            )
+            hazards = lint_semantic_divergence([sv_lint])
+            self.assertTrue(any(h["rule"] == "x_assignment" and h["line"] == 3 for h in hazards), hazards)
+            self.assertFalse(any(h["line"] == 2 for h in hazards), hazards)
+
+            # 3. BMC depth guard off-by-one: depth == required_min_depth must trigger warning
+            bmc_warn = fv_run_sby(
+                files=[SYNC_FIFO, FV_SYNC_FIFO],
+                top="fv_sync_fifo",
+                mode="bmc",
+                depth=4,
+                required_min_depth=4,
+                engine="smtbmc boolector",
+                keep_traces=False,
+            )
+            self.assertTrue(
+                any("does not exceed required_min_depth" in w for w in bmc_warn["warnings"]),
+                f"Expected off-by-one depth warning: {bmc_warn['warnings']}",
+            )
+
+            # 4. miter_dprove with assume(...) constraint (verifies ABC `fold` + separate gold/gate elab)
+            miter_sv = tmp / "miter_fifo.sv"
+            miter_sv.write_text(
+                "module miter_fifo (\n"
+                "    input logic clk, input logic rst_n,\n"
+                "    input logic wr_en, input logic [7:0] wr_data,\n"
+                "    input logic rd_en\n"
+                ");\n"
+                "    logic [7:0] rd_g, rd_t;\n"
+                "    logic full_g, empty_g, full_t, empty_t;\n"
+                "    logic [2:0] cnt_g, cnt_t;\n"
+                "    sync_fifo_gold u_gold (\n"
+                "        .clk(clk), .rst_n(rst_n), .wr_en(wr_en), .wr_data(wr_data),\n"
+                "        .rd_en(rd_en), .rd_data(rd_g), .full(full_g), .empty(empty_g), .count(cnt_g)\n"
+                "    );\n"
+                "    sync_fifo u_gate (\n"
+                "        .clk(clk), .rst_n(rst_n), .wr_en(wr_en), .wr_data(wr_data),\n"
+                "        .rd_en(rd_en), .rd_data(rd_t), .full(full_t), .empty(empty_t), .count(cnt_t)\n"
+                "    );\n"
+                "    reg f_init = 1'b0;\n"
+                "    always @(posedge clk) f_init <= 1'b1;\n"
+                "    always @(*) if (!f_init) assume (!rst_n);\n"
+                "    always @(posedge clk) if (f_init && rst_n) begin\n"
+                "        assert (full_g == full_t && empty_g == empty_t && cnt_g == cnt_t && rd_g == rd_t);\n"
+                "    end\n"
+                "endmodule\n",
+                encoding="utf-8",
+            )
+            sec_miter = fv_run_sec_rtl(
+                gold_files=[SYNC_FIFO],
+                gate_files=[SYNC_FIFO_REF],
+                top_module="sync_fifo",
+                method="miter_dprove",
+                miter_file=str(miter_sv),
+                miter_top="miter_fifo",
+            )
+            self.assertTrue(sec_miter["ok"], f"miter_dprove with assume failed: {sec_miter}")
+            self.assertEqual(sec_miter["verdict"], "EQUIVALENT")
+
+            # 5. inspect_cex only_changing_signals filters BEFORE max_signals truncation
+            vcd_file = tmp / "changing.vcd"
+            vcd_file.write_text(
+                "$timescale 1ns $end\n"
+                "$scope module top $end\n"
+                "$var wire 1 ! const_a $end\n"
+                "$var wire 1 \" const_b $end\n"
+                "$var wire 1 # const_c $end\n"
+                "$var wire 1 $ toggling_sig $end\n"
+                "$upscope $end\n"
+                "$enddefinitions $end\n"
+                "#0\n0!\n0\"\n1#\n0$\n"
+                "#10\n1$\n",
+                encoding="utf-8",
+            )
+            cex_info = inspect_cex(vcd_file, max_signals=2, only_changing_signals=True)
+            self.assertTrue(cex_info["ok"])
+            self.assertEqual(cex_info["displayed_signals"], ["top.toggling_sig"])
+            self.assertIn("top.toggling_sig", cex_info["step_0_state"])
+            self.assertEqual(cex_info["final_step_state"]["top.toggling_sig"], "1")
+            self.assertEqual(cex_info["table_markdown"].splitlines()[-2:], ["| 0 | 0 |", "| 1 | 1 |"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_08_sec_multiclock_valid_qual_and_cex_vcd(self) -> None:
+        from fpv_mcp.runner import cleanup_all_retained
+
+        tmp = Path(tempfile.mkdtemp(prefix="ai4fpv_test_sec2_"))
+        try:
+            gold_sv = tmp / "dual_pipe_gold.sv"
+            gate_sv = tmp / "dual_pipe_gate.sv"
+            bad_gate_sv = tmp / "dual_pipe_bad.sv"
+
+            gold_sv.write_text(
+                "module dual_pipe (\n"
+                "    input  logic       wclk,\n"
+                "    input  logic       wrst,\n"
+                "    input  logic       rclk,\n"
+                "    input  logic       rrst,\n"
+                "    input  logic       in_valid,\n"
+                "    input  logic [7:0] in_data,\n"
+                "    output logic       out_valid,\n"
+                "    output logic [7:0] out_d\n"
+                ");\n"
+                "    logic       v_q;\n"
+                "    logic [7:0] d_q;\n"
+                "    always_ff @(posedge wclk) begin\n"
+                "        if (wrst) v_q <= 1'b0;\n"
+                "        else      v_q <= in_valid;\n"
+                "    end\n"
+                "    always_ff @(posedge wclk) begin\n"
+                "        if (in_valid) d_q <= in_data ^ 8'h5A;\n"
+                "    end\n"
+                "    always_ff @(posedge rclk) begin\n"
+                "        if (rrst) out_valid <= 1'b0;\n"
+                "        else      out_valid <= v_q;\n"
+                "    end\n"
+                "    always_ff @(posedge rclk) begin\n"
+                "        if (v_q) out_d <= d_q;\n"
+                "    end\n"
+                "endmodule\n",
+                encoding="utf-8",
+            )
+            # Gate encodes v_q inverted and writes garbage to out_d whenever !v_q
+            gate_sv.write_text(
+                "module dual_pipe (\n"
+                "    input  logic       wclk,\n"
+                "    input  logic       wrst,\n"
+                "    input  logic       rclk,\n"
+                "    input  logic       rrst,\n"
+                "    input  logic       in_valid,\n"
+                "    input  logic [7:0] in_data,\n"
+                "    output logic       out_valid,\n"
+                "    output logic [7:0] out_d\n"
+                ");\n"
+                "    logic       v_n_q;\n"
+                "    logic [7:0] d_q;\n"
+                "    always_ff @(posedge wclk) begin\n"
+                "        if (wrst) v_n_q <= 1'b1;\n"
+                "        else      v_n_q <= ~in_valid;\n"
+                "    end\n"
+                "    always_ff @(posedge wclk) begin\n"
+                "        if (in_valid) d_q <= in_data ^ 8'h5A;\n"
+                "        else          d_q <= 8'hEE;\n"
+                "    end\n"
+                "    always_ff @(posedge rclk) begin\n"
+                "        if (rrst) out_valid <= 1'b0;\n"
+                "        else      out_valid <= ~v_n_q;\n"
+                "    end\n"
+                "    always_ff @(posedge rclk) begin\n"
+                "        if (~v_n_q) out_d <= d_q;\n"
+                "        else        out_d <= 8'h99;\n"
+                "    end\n"
+                "endmodule\n",
+                encoding="utf-8",
+            )
+            bad_gate_sv.write_text(
+                gate_sv.read_text(encoding="utf-8").replace("8'h5A", "8'h5B"),
+                encoding="utf-8",
+            )
+
+            # Equivalent when out_d is qualified by out_valid
+            eq = fv_run_sec_rtl(
+                gold_files=[str(gold_sv)],
+                gate_files=[str(gate_sv)],
+                top_module="dual_pipe",
+                method="auto_dprove",
+                reset_cycles=2,
+                valid_qualified_outputs={"out_valid": ["out_d"]},
+                keep_traces=False,
+            )
+            self.assertTrue(eq["ok"], f"Multi-clock valid-qualified SEC failed: {eq}")
+            self.assertEqual(eq["verdict"], "EQUIVALENT")
+            self.assertEqual(set(eq["clocks_unified"]), {"wclk", "rclk"})
+            self.assertEqual(set(eq["resets_constrained"]), {"wrst", "rrst"})
+
+            # Real 1-bit bug must return NOT_EQUIVALENT and emit inspectable sec_cex.vcd
+            neq = fv_run_sec_rtl(
+                gold_files=[str(gold_sv)],
+                gate_files=[str(bad_gate_sv)],
+                top_module="dual_pipe",
+                method="auto_dprove",
+                reset_cycles=2,
+                valid_qualified_outputs={"out_valid": ["out_d"]},
+                keep_traces=True,
+            )
+            self.assertFalse(neq["ok"])
+            self.assertEqual(neq["verdict"], "NOT_EQUIVALENT")
+            self.assertTrue(neq.get("trace_files"), f"Expected sec_cex.vcd trace_files: {neq}")
+            vcd_path = neq["trace_files"][0]
+            self.assertTrue(Path(vcd_path).exists())
+            cex = fv_inspect_cex(vcd_path=vcd_path, only_changing_signals=True)
+            self.assertTrue(cex["ok"], f"fv_inspect_cex failed on SEC CEX VCD: {cex}")
+            self.assertGreaterEqual(cex["total_steps"], 2)
+        finally:
+            cleanup_all_retained()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_09_sby_depth_guard_and_per_prop_fallback(self) -> None:
+        from unittest import mock
+        from fpv_mcp import sby_engine
+
+        tmp = Path(tempfile.mkdtemp(prefix="ai4fpv_test_sby4_"))
+        try:
+            # 1. Existing .sby file must enforce required_min_depth via parsed [options]
+            sby_file = tmp / "shallow_bmc.sby"
+            sby_file.write_text(
+                "[options]\n"
+                "mode bmc\n"
+                "depth 4\n\n"
+                "[engines]\n"
+                "smtbmc boolector\n\n"
+                "[script]\n"
+                "read -sv sync_fifo.sv fv_sync_fifo.sv\n"
+                "prep -top fv_sync_fifo\n\n"
+                "[files]\n"
+                f"{SYNC_FIFO}\n"
+                f"{FV_SYNC_FIFO}\n",
+                encoding="utf-8",
+            )
+            res = fv_run_sby(
+                sby_file=str(sby_file),
+                required_min_depth=6,
+                keep_traces=False,
+            )
+            self.assertEqual(res["mode"], "bmc")
+            self.assertEqual(res["depth"], 4)
+            self.assertTrue(
+                any("does not exceed required_min_depth" in w for w in res["warnings"]),
+                f"Expected depth guard warning for existing .sby: {res}",
+            )
+
+            # 2. Per-property fallback chain: force primary ABC PDR & dprove to UNDECIDED and verify Pono proves it
+            def fake_abc(target_aig, idx, subcmd, cwd, timeout_sec, config):
+                return ("UNDECIDED", 0.01, None, None)
+
+            with mock.patch.object(sby_engine, "_run_abc_property", side_effect=fake_abc):
+                pp = fv_prove_per_property(
+                    files=[SYNC_FIFO, FV_SYNC_FIFO],
+                    top="fv_sync_fifo",
+                    property_indices=[0],
+                    per_property_timeout_sec=30,
+                    fallback_engines=["abc dprove", "pono ic3bits"],
+                )
+            self.assertTrue(pp["ok"], f"Fallback to pono failed: {pp}")
+            self.assertEqual(pp["summary"].get("PROVED"), 1)
+            prop0 = pp["properties"][0]
+            self.assertEqual(prop0["verdict"], "PROVED")
+            self.assertEqual(prop0["engine_used"], "pono ic3bits")
+            self.assertEqual([a["engine"] for a in prop0["attempts"]], ["abc pdr", "abc dprove", "pono ic3bits"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_10_installer_roundtrip(self) -> None:
+        import json
+        from fpv_mcp.installer import install_skill, merge_mcp_config, uninstall_all
+
+        tmp = Path(tempfile.mkdtemp(prefix="ai4fpv_test_inst_"))
+        try:
+            dest_skill = tmp / "skills" / "rtl-fpv-workflow"
+            dest_mcp = tmp / "mcp-config.json"
+            # Pre-seed an unrelated MCP server to guarantee safe merge/uninstall
+            dest_mcp.write_text(
+                json.dumps({"mcpServers": {"other-tool": {"command": "node", "args": ["x.js"]}}}, indent=2),
+                encoding="utf-8",
+            )
+
+            # Dry-run must not create skill or modify config
+            plan_skill = install_skill(dest_skill, link_mode="copy", dry_run=True)
+            plan_mcp = merge_mcp_config(dest_mcp, dry_run=True)
+            self.assertEqual(plan_skill["status"], "planned")
+            self.assertEqual(plan_mcp["status"], "planned")
+            self.assertFalse(dest_skill.exists())
+            self.assertNotIn("fpv-mcp", json.loads(dest_mcp.read_text(encoding="utf-8"))["mcpServers"])
+
+            # Real install (auto -> junction on Windows)
+            inst_skill = install_skill(dest_skill, link_mode="auto", dry_run=False)
+            inst_mcp = merge_mcp_config(dest_mcp, dry_run=False)
+            self.assertEqual(inst_skill["status"], "installed")
+            self.assertTrue((dest_skill / "SKILL.md").exists())
+            self.assertEqual(inst_mcp["status"], "updated")
+            merged = json.loads(dest_mcp.read_text(encoding="utf-8"))["mcpServers"]
+            self.assertIn("other-tool", merged)
+            self.assertIn("fpv-mcp", merged)
+            self.assertEqual(merged["fpv-mcp"]["args"], ["-m", "fpv_mcp.server"])
+
+            # Clean uninstall removes fpv-mcp & skill without touching other-tool
+            un = uninstall_all(dest_skill, dest_mcp, dry_run=False)
+            self.assertTrue(un["removed_skill"])
+            self.assertTrue(un["removed_mcp_entry"])
+            self.assertFalse(dest_skill.exists())
+            after = json.loads(dest_mcp.read_text(encoding="utf-8"))["mcpServers"]
+            self.assertIn("other-tool", after)
+            self.assertNotIn("fpv-mcp", after)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_11_claude_review_soundness_regressions(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="ai4fpv_test_sound_"))
+        try:
+            # F1: Harness with regular output ports + mixed true & false assertions
+            f1_sv = tmp / "pp_mixed_out.sv"
+            f1_sv.write_text(
+                "module pp_mixed_out (\n"
+                "    input  logic       clk,\n"
+                "    input  logic       rst_n,\n"
+                "    input  logic       en,\n"
+                "    output logic [3:0] q,\n"
+                "    output logic       ovf\n"
+                ");\n"
+                "    logic [3:0] cnt;\n"
+                "    always_ff @(posedge clk) begin\n"
+                "        if (!rst_n) cnt <= 4'd0;\n"
+                "        else if (en) cnt <= cnt + 4'd1;\n"
+                "    end\n"
+                "    assign q   = cnt;\n"
+                "    assign ovf = &cnt;\n"
+                "    reg f_init = 1'b0;\n"
+                "    always @(posedge clk) f_init <= 1'b1;\n"
+                "    always @(*) if (!f_init) assume (!rst_n);\n"
+                "    always @(posedge clk) if (f_init && rst_n) begin\n"
+                "        a_true_mirror: assert (q == cnt);\n"
+                "        a_false_never7: assert (cnt != 4'd7);\n"
+                "    end\n"
+                "endmodule\n",
+                encoding="utf-8",
+            )
+            pp = fv_prove_per_property(
+                files=[str(f1_sv)],
+                top="pp_mixed_out",
+                per_property_timeout_sec=30,
+                fallback_engines=[],
+            )
+            self.assertTrue(pp["ok"])
+            self.assertFalse(pp["all_proved"])
+            self.assertEqual(pp["total_properties"], 2)
+            by_name = {p["property"]: p for p in pp["properties"]}
+            self.assertIn(by_name["a_true_mirror"]["verdict"], ("PROVED", "TRIVIAL_PROVED"))
+            self.assertEqual(by_name["a_false_never7"]["verdict"], "DISPROVED")
+            self.assertIsNotNone(by_name["a_false_never7"]["cex_frame"])
+            self.assertGreaterEqual(by_name["a_false_never7"]["cex_frame"], 7)
+            self.assertIn("delete -output", pp.get("generated_ys", ""))
+
+            # F2a: Tautological assertion with output ports must score 0% caught in random mutation
+            f2_taut = tmp / "mut_taut.sv"
+            f2_taut.write_text(
+                "module mut_taut (\n"
+                "    input  logic       clk,\n"
+                "    input  logic       rst_n,\n"
+                "    input  logic       en,\n"
+                "    output logic [3:0] q\n"
+                ");\n"
+                "    logic [3:0] cnt;\n"
+                "    always_ff @(posedge clk) begin\n"
+                "        if (!rst_n) cnt <= 4'd0;\n"
+                "        else if (en) cnt <= cnt + 4'd1;\n"
+                "    end\n"
+                "    assign q = cnt;\n"
+                "    reg f_init = 1'b0;\n"
+                "    always @(posedge clk) f_init <= 1'b1;\n"
+                "    always @(*) if (!f_init) assume (!rst_n);\n"
+                "    always @(posedge clk) if (f_init && rst_n) begin\n"
+                "        a_trivial: assert (1'b1 || (q == cnt));\n"
+                "    end\n"
+                "endmodule\n",
+                encoding="utf-8",
+            )
+            mut_t = fv_check_mutation(
+                files=[str(f2_taut)],
+                top="mut_taut",
+                strategy="random",
+                target_module="mut_taut",
+                num_mutations=8,
+                depth=10,
+            )
+            self.assertEqual(mut_t["caught"], 0, f"Tautological assertion falsely caught mutations: {mut_t}")
+            self.assertEqual(mut_t["detection_rate_pct"], 0.0)
+
+            # F2b: Broken baseline must fail closed with BASELINE_FAILED
+            mut_bad_base = fv_check_mutation(
+                files=[str(f1_sv)],
+                top="pp_mixed_out",
+                strategy="targeted",
+                mutations=[{"name": "noop", "file": "pp_mixed_out.sv", "find": "cnt + 4'd1", "replace": "cnt + 4'd2"}],
+                depth=10,
+                engine="smtbmc boolector",
+            )
+            self.assertFalse(mut_bad_base["ok"])
+            self.assertEqual(mut_bad_base["verdict"], "BASELINE_FAILED")
+
+            # F2c: expected_assertion mismatch must report WRONG_ASSERTION_CAUGHT
+            mut_wrong = fv_check_mutation(
+                files=[SYNC_FIFO, FV_SYNC_FIFO],
+                top="fv_sync_fifo",
+                strategy="targeted",
+                mutations=[
+                    {
+                        "name": "wrong_expect",
+                        "file": "sync_fifo.sv",
+                        "find": "wire do_wr = wr_en && !full;",
+                        "replace": "wire do_wr = wr_en;",
+                        "expected_assertion": "a_nonexistent_prop_xyz",
+                    }
+                ],
+                depth=12,
+                engine="smtbmc boolector",
+            )
+            self.assertFalse(mut_wrong["ok"])
+            self.assertEqual(mut_wrong["results"][0]["verdict"], "WRONG_ASSERTION_CAUGHT")
+
+            # F3 + F4: Run Registry binding & property_sources breakdown
+            self.assertIn("run_id", pp)
+            rep_verified = fv_generate_report(
+                module_name="pp_mixed_out",
+                run_ids=[pp["run_id"]],
+                property_sources={"a_true_mirror": "spec:REQ-1", "a_false_never7": "impl"},
+                frontend="slang",
+                proof_type="Per-Property ABC PDR",
+                bridging_status="Minimum pre-synthesis check only",
+                parameters_used={},
+                production_extrapolation="N/A",
+                assumptions=["rst_n=0 at cycle 0"],
+            )
+            self.assertTrue(rep_verified["ok"])
+            self.assertTrue(rep_verified["verified_from_registry"])
+            self.assertIn("filled in by the MCP server from its records", rep_verified["report_markdown"])
+            self.assertNotIn("amper", rep_verified["report_markdown"])
+            self.assertIn(pp["run_id"], rep_verified["report_markdown"])
+            self.assertIn("a_true_mirror", rep_verified["report_markdown"])
+            self.assertIn("spec:REQ-1", rep_verified["report_markdown"])
+
+            rep_manual = fv_generate_report(
+                module_name="manual_only",
+                frontend="slang",
+                proof_type="BMC",
+                bridging_status="None",
+                parameters_used={},
+                production_extrapolation="N/A",
+                assumptions=[],
+                results_table=[{"name": "p0", "engine": "abc", "depth": "10", "verdict": "PROVED", "elapsed_sec": 0.1}],
+            )
+            self.assertFalse(rep_manual["verified_from_registry"])
+            self.assertIn("UNVERIFIED MANUAL SUMMARY", rep_manual["report_markdown"])
+
+            # F5.3: Real inferred latch detection via Yosys $dlatch
+            latch_sv = tmp / "latch_dut.sv"
+            latch_sv.write_text(
+                "module latch_dut(input logic en, input logic [3:0] d, output logic [3:0] q);\n"
+                "    always @(*) if (en) q = d;\n"
+                "endmodule\n",
+                encoding="utf-8",
+            )
+            latch_res = fv_analyze_design(files=[str(latch_sv)], top="latch_dut")
+            self.assertTrue(latch_res["ok"])
+            self.assertGreater(latch_res["inferred_latch_count"], 0, f"Latch not detected: {latch_res}")
+            self.assertTrue(any(h["rule"] == "inferred_latch" for h in latch_res["semantic_hazards"]))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_13_acceptance_defects_aux_files_and_explicit_no_reset(self) -> None:
+        """Acceptance defects #4 (analyze_design aux_files) and #2 (reset_signals=[])."""
+        tmp = Path(tempfile.mkdtemp(prefix="ai4fpv_test_acc_"))
+        try:
+            # --- Defect #4: $readmemh ROM tables must be staged for fv_analyze_design ---
+            # The table lives in a different directory from the HDL: Yosys also searches the
+            # source file's own directory, so a .mem next to the .sv would pass without staging.
+            (tmp / "data").mkdir()
+            mem = tmp / "data" / "rom_tbl.mem"
+            mem.write_text("\n".join(f"{(i * 7 + 3) & 0xFF:02x}" for i in range(16)) + "\n", encoding="utf-8")
+            rom_sv = tmp / "rom_dut.sv"
+            rom_sv.write_text(
+                "module rom_dut (\n"
+                "    input  logic       clk,\n"
+                "    input  logic [3:0] addr,\n"
+                "    output logic [7:0] q\n"
+                ");\n"
+                "    logic [7:0] rom [0:15];\n"
+                '    initial $readmemh("rom_tbl.mem", rom);\n'
+                "    always_ff @(posedge clk) q <= rom[addr];\n"
+                "    always @(posedge clk) a_q_known: assert (q !== 8'hxx || 1'b1);\n"
+                "endmodule\n",
+                encoding="utf-8",
+            )
+            for fe in ("auto", "yosys_sv"):
+                unstaged = fv_analyze_design(files=[str(rom_sv)], top="rom_dut", frontend=fe)
+                self.assertFalse(unstaged["ok"], f"expected failure without the ROM table ({fe}): {unstaged}")
+                via_aux = fv_analyze_design(files=[str(rom_sv)], top="rom_dut", frontend=fe, aux_files=[str(mem)])
+                self.assertTrue(via_aux["ok"], f"analyze with aux_files failed ({fe}): {via_aux}")
+                via_files = fv_analyze_design(files=[str(rom_sv), str(mem)], top="rom_dut", frontend=fe)
+                self.assertTrue(via_files["ok"], f"analyze with .mem in files failed ({fe}): {via_files}")
+            with self.assertRaises(FileNotFoundError):
+                fv_analyze_design(files=[str(rom_sv)], top="rom_dut", aux_files=[str(tmp / "missing.mem")])
+
+            # --- Defect #2: reset_signals=[] must disable name-based reset auto-detection ---
+            cnt_sv = tmp / "rst_cnt.sv"
+            cnt_sv.write_text(
+                "module rst_cnt (\n"
+                "    input  logic       clk,\n"
+                "    input  logic       rst,\n"
+                "    input  logic       en,\n"
+                "    output logic [3:0] q\n"
+                ");\n"
+                "    always_ff @(posedge clk) begin\n"
+                "        if (rst)     q <= 4'd0;\n"
+                "        else if (en) q <= q + 4'd1;\n"
+                "    end\n"
+                "endmodule\n",
+                encoding="utf-8",
+            )
+            common = dict(
+                gold_files=[str(cnt_sv)],
+                gate_files=[str(cnt_sv)],
+                top_module="rst_cnt",
+                method="auto_dprove",
+                keep_traces=False,
+            )
+            auto = fv_run_sec_rtl(**common)
+            self.assertEqual(auto["verdict"], "EQUIVALENT", f"auto reset SEC failed: {auto}")
+            self.assertEqual(auto["actual_miter_mode"], "reset_aware_sv")
+            self.assertEqual(auto["resets_constrained"], ["rst"])
+
+            no_rst = fv_run_sec_rtl(**common, reset_signals=[])
+            self.assertEqual(no_rst["verdict"], "EQUIVALENT", f"explicit no-reset SEC failed: {no_rst}")
+            self.assertEqual(no_rst["actual_miter_mode"], "unconstrained_zero_init")
+            self.assertTrue(any("as requested" in w for w in no_rst["warnings"]), no_rst["warnings"])
+            self.assertFalse(any("Fell back" in w for w in no_rst["warnings"]), no_rst["warnings"])
+        finally:
+            cleanup_all_retained()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_14_field_report_usability_regressions(self) -> None:
+        """Field-report items: log size, ABC witness failure, probes, sby options, EOL, CEX table, jobs."""
+        import os
+        import subprocess
+        import sys
+        import time
+
+        from fpv_mcp.sby_engine import _parse_sby_output, condense_sby_log, generate_sby_text
+        from fpv_mcp.server import fv_job_cancel, fv_job_status
+
+        # --- M3: an ABC counterexample followed by a witness-conversion crash is still a FAIL ---
+        abc_log = (
+            "SBY 10:00:00 [C:\\T\\ai4fpv_sby_ab12_x\\sby_out] engine_0: Output 1 of miter \"m\" was asserted in frame 55.\n"
+            "SBY 10:00:01 [C:\\T\\ai4fpv_sby_ab12_x\\sby_out] engine_0: AssertionError\n"
+            "SBY 10:00:01 [C:\\T\\ai4fpv_sby_ab12_x\\sby_out] DONE (ERROR, rc=16)\n"
+        )
+        self.assertEqual(_parse_sby_output(abc_log)["abc_cex_frame"], 55)
+
+        # --- M2: prefixes, copy records and per-step lines are removed from the returned log ---
+        noisy = "".join(
+            f"SBY 10:00:0{i % 10} [C:\\T\\ai4fpv_sby_ab12_x\\sby_out] engine_0: ##   0:00:00  Checking assertions in step {i}..\n"
+            for i in range(40)
+        )
+        noisy = (
+            "SBY 10:00:00 [C:\\T\\ai4fpv_sby_ab12_x\\sby_out] Copy 'C:\\a\\x.sv' to 'C:\\T\\ai4fpv_sby_ab12_x\\sby_out\\src\\x.sv'.\n"
+            "SBY 10:00:00 [C:\\T\\ai4fpv_sby_ab12_x\\sby_out] base: Warning: Wire top.\\p_x [1] is used but has no driver.\n"
+            "SBY 10:00:00 [C:\\T\\ai4fpv_sby_ab12_x\\sby_out] base: Warning: Wire top.\\p_x [0] is used but has no driver.\n"
+            + noisy
+            + "SBY 10:00:09 [C:\\T\\ai4fpv_sby_ab12_x\\sby_out] DONE (PASS, rc=0)\n"
+        )
+        short = condense_sby_log(noisy, 30)
+        self.assertNotIn("SBY 10:00", short)
+        self.assertNotIn("Copy '", short)
+        self.assertEqual(short.count("no driver"), 1)
+        self.assertIn("step progress lines omitted", short)
+        self.assertLessEqual(len(short.splitlines()), 30)
+        self.assertEqual(_parse_sby_output(noisy)["undriven_wires"], ["p_x"])
+
+        # --- M7 / M8: skip, extra options and `vcd off` reach the generated .sby ---
+        _, sby_txt = generate_sby_text(
+            [SYNC_FIFO, FV_SYNC_FIFO], top="fv_sync_fifo", skip=5, write_vcd=False, extra_options=["append 2"]
+        )
+        opts = sby_txt.split("[engines]")[0]
+        for needle in ("skip 5", "vcd off", "append 2"):
+            self.assertIn(needle, opts)
+        with self.assertRaises(ValueError):
+            generate_sby_text([SYNC_FIFO], top="x", extra_options=["depth 99"])
+        with self.assertRaises(ValueError):
+            generate_sby_text([SYNC_FIFO], top="x", mode="prove", skip=3)
+
+        # --- Acceptance defect #3: `expect fail` success must be distinguishable from a real failure ---
+        exp_tmp = Path(tempfile.mkdtemp(prefix="ai4fpv_test_exp_"))
+        try:
+            reach_sv = exp_tmp / "reach.sv"
+            reach_sv.write_text(
+                "module reach(input logic clk);\n"
+                " reg [3:0] c = 4'd0;\n"
+                " always @(posedge clk) c <= c + 4'd1;\n"
+                " always @(posedge clk) a_never5: assert (c != 4'd5);\n"
+                "endmodule\n",
+                encoding="utf-8",
+            )
+            base = dict(files=[str(reach_sv)], top="reach", mode="bmc", engine="smtbmc boolector", keep_traces=False)
+            plain = fv_run_sby(**base, depth=12)
+            self.assertEqual((plain["status"], plain["expected_status"], plain["expectation_met"]), ("FAIL", "pass", False))
+            self.assertIsNone(plain["status_note"])
+            reached = fv_run_sby(**base, depth=12, expect="fail")
+            self.assertEqual((reached["status"], reached["expectation_met"]), ("FAIL", True))
+            self.assertIn("not an unexpected failure", reached["status_note"])
+            not_reached = fv_run_sby(**base, depth=3, expect="fail")
+            self.assertEqual((not_reached["status"], not_reached["expectation_met"]), ("PASS", False))
+            self.assertIn("did NOT occur", not_reached["status_note"])
+            passed = fv_run_sby(**base, depth=3)
+            self.assertEqual((passed["status"], passed["expectation_met"], passed["status_note"]), ("PASS", True, None))
+
+            # The same through an existing multi-task .sby file with a per-task `expect`
+            sby = exp_tmp / "reach.sby"
+            sby.write_text(
+                "[tasks]\nreach\nsafe\n\n[options]\nmode bmc\nreach: depth 12\nreach: expect fail\nsafe: depth 3\n\n"
+                "[engines]\nsmtbmc boolector\n\n[script]\nread -formal -sv reach.sv\nprep -top reach\n\n[files]\nreach.sv\n",
+                encoding="utf-8",
+            )
+            via_file = fv_run_sby(sby_file=str(sby), task="reach", keep_traces=False)
+            self.assertEqual(
+                (via_file["status"], via_file["expected_status"], via_file["expectation_met"]), ("FAIL", "fail", True)
+            )
+            safe = fv_run_sby(sby_file=str(sby), task="safe", keep_traces=False)
+            self.assertEqual((safe["status"], safe["expected_status"], safe["expectation_met"]), ("PASS", "pass", True))
+
+            rep = fv_generate_report(
+                module_name="reach", run_ids=[reached["run_id"], not_reached["run_id"], plain["run_id"]],
+                frontend="slang", proof_type="BMC", bridging_status="None", parameters_used={},
+                production_extrapolation="N/A", assumptions=[],
+            )["report_markdown"]
+            self.assertIn("FAIL (expected: fail)", rep)
+            self.assertIn("PASS (UNEXPECTED: task declared expect fail)", rep)
+        finally:
+            shutil.rmtree(exp_tmp, ignore_errors=True)
+
+        # --- Acceptance defect #5: every per-property result carries its source location, so an
+        # unlabelled assertion (opaque `$18`-style name under slang) can still be found ---
+        src_tmp = Path(tempfile.mkdtemp(prefix="ai4fpv_test_src_"))
+        try:
+            (src_tmp / "d.sv").write_text(
+                "module d(input logic clk, input logic rst, output logic [3:0] c);\n"
+                " always_ff @(posedge clk) if (rst) c <= 0; else c <= c + 4'd1;\n"
+                " always_ff @(posedge clk) if (!rst) assert (c <= 4'd15);\n"  # d.sv:3, unlabelled, in the DUT
+                "endmodule\n",
+                encoding="utf-8",
+            )
+            (src_tmp / "fv.sv").write_text(
+                "module fv(input logic clk, input logic rst);\n"
+                " logic [3:0] c;\n"
+                " d dut(.*);\n"
+                " reg i = 1'b1; always @(posedge clk) i <= 1'b0;\n"
+                " always @(*) if (i) assume (rst);\n"
+                " always @(posedge clk) if (!rst && !i) begin\n"
+                "   assert (c != 4'd9);\n"  # fv.sv:7, unlabelled, false
+                "   a_named: assert (c <= 4'd15);\n"  # fv.sv:8, labelled, true
+                " end\n"
+                "endmodule\n",
+                encoding="utf-8",
+            )
+            for fe in ("slang", "yosys_sv"):
+                pp = fv_prove_per_property(
+                    files=[str(src_tmp / "d.sv"), str(src_tmp / "fv.sv")], top="fv", frontend=fe, fallback_engines=[]
+                )
+                by_src = {p["src"]: p for p in pp["properties"]}
+                self.assertEqual(set(by_src), {"d.sv:3", "fv.sv:7", "fv.sv:8"}, f"[{fe}] {pp['properties']}")
+                self.assertEqual(by_src["fv.sv:7"]["verdict"], "DISPROVED", f"[{fe}] {by_src['fv.sv:7']}")
+                self.assertEqual(by_src["fv.sv:8"]["property"], "a_named")
+                # Both true properties compare a 4-bit value against 15, so they may fold to a constant.
+                self.assertIn(by_src["fv.sv:8"]["verdict"], ("PROVED", "TRIVIAL_PROVED"))
+                self.assertIn(by_src["d.sv:3"]["verdict"], ("PROVED", "TRIVIAL_PROVED"))
+        finally:
+            shutil.rmtree(src_tmp, ignore_errors=True)
+
+        tmp = Path(tempfile.mkdtemp(prefix="ai4fpv_test_field_"))
+        try:
+            dut = tmp / "cnt.sv"
+            dut.write_bytes(
+                b"module cnt(input logic clk, input logic rst, output logic o);\n"
+                b" logic [3:0] c;\n"
+                b" always_ff @(posedge clk) if (rst) c <= 0; else c <= c + 4'd1;\n"
+                b" assign o = c[3];\nendmodule\n"
+            )
+
+            def harness(name: str, newline: bytes, limit: str = "4'd9") -> str:
+                body = (
+                    "module fv_cnt(input logic clk, input logic rst);\n"
+                    " logic o;\n cnt dut(.clk(clk), .rst(rst), .o(o));\n"
+                    " wire [3:0] p_c;\n wire p_unused;\n wire p_free;\n"
+                    " reg f_pv = 1'b0;\n always @(posedge clk) f_pv <= 1'b1;\n"
+                    " always @(*) if (!f_pv) assume (rst);\n"
+                    " always @(posedge clk) if (f_pv) assume (!rst);\n"
+                    "\n\n"
+                    f" always @(posedge clk) if (f_pv && !rst) a_small: assert (p_c < {limit});\n"  # line 13
+                    " always @(posedge clk) c_o: cover (o && !p_free);\n"
+                    "endmodule\n"
+                )
+                p = tmp / name
+                p.write_bytes(body.encode().replace(b"\n", newline))
+                return str(p)
+
+            probes = {"p_c": "dut.c", "p_unused": "dut.o"}
+
+            # --- M6 / M9 / S4: unused probe wire needs no `keep`; doubled-CR files keep real line
+            # numbers; a declared-but-unbound probe (`p_free`) is reported.
+            for fe in ("auto", "yosys_sv"):
+                for nl_name, nl in (("lf", b"\n"), ("crcrlf", b"\r\r\n")):
+                    run = fv_run_sby(
+                        files=[str(dut), harness(f"fv_{nl_name}.sv", nl)],
+                        top="fv_cnt", mode="bmc", depth=14, engine="smtbmc boolector",
+                        frontend=fe, probes=probes,
+                    )
+                    self.assertEqual(run["status"], "FAIL", f"{fe}/{nl_name}: {run}")
+                    srcs = [f.get("src", "") for f in run["failed_assertions"]]
+                    self.assertTrue(any(f"fv_{nl_name}.sv:13." in s for s in srcs), f"{fe}/{nl_name}: {srcs}")
+                    self.assertTrue(any("p_free" in w and "p_c" not in w for w in run["warnings"]), run["warnings"])
+                    self.assertEqual(
+                        any("irregular line endings" in w for w in run["warnings"]), nl_name == "crcrlf", run["warnings"]
+                    )
+            self.assertTrue(run["log_file"] and Path(run["log_file"]).exists())
+            self.assertNotIn("ai4fpv_sby_", run["log_tail"])
+
+            # --- M4: one row per cycle, caller's column order, witness hidden, unmatched reported ---
+            cex = fv_inspect_cex(
+                vcd_path=run["trace_files"][0], signals=["p_c", "fv_cnt.rst", "nosuch"], aliases={"p_c": "cnt"},
+                changes_only=False,
+            )
+            self.assertEqual(cex["displayed_signals"], ["fv_cnt.p_c", "fv_cnt.rst"])
+            self.assertEqual(cex["unmatched_patterns"], ["nosuch"])
+            self.assertEqual(cex["sampling"], "one row per clock cycle")
+            self.assertEqual(cex["table_markdown"].splitlines()[0], "| step | cnt | fv_cnt.rst |")
+            self.assertEqual(cex["rows_shown"], cex["total_steps"])
+            self.assertLessEqual(cex["total_steps"], 14)  # NOT doubled by half-cycle rows
+            win = fv_inspect_cex(vcd_path=run["trace_files"][0], signals=["p_c"], start_step=4, end_step=6)
+            self.assertEqual([ln.split("|")[1].strip() for ln in win["table_markdown"].splitlines()[2:]], ["4", "5", "6"])
+            capped = fv_inspect_cex(vcd_path=run["trace_files"][0], signals=["p_c"], max_steps=4)
+            self.assertIn("start_step=", capped["omitted_steps"])
+
+            # --- M8: keep_traces=False writes no VCD ---
+            quiet = fv_run_sby(
+                files=[str(dut), harness("fv_q.sv", b"\n")], top="fv_cnt", mode="bmc", depth=14,
+                engine="smtbmc boolector", probes=probes, keep_traces=False, skip=2,
+            )
+            self.assertEqual(quiet["status"], "FAIL")
+            self.assertEqual(quiet["trace_files"], [])
+            self.assertNotIn("--dump-vcd", quiet["log_tail"])
+
+            # --- M1 / M5: background job reports progress, and cancel kills the process tree ---
+            job = fv_run_sby(
+                files=[str(dut), harness("fv_long.sv", b"\n", "5'd16")], top="fv_cnt", mode="bmc", depth=200000,
+                engine="smtbmc boolector", probes=probes, background=True, timeout_sec=600,
+            )
+            self.assertEqual(job["state"], "RUNNING")
+            progress = None
+            for _ in range(60):
+                time.sleep(0.5)
+                st = fv_job_status(job["job_id"])
+                self.assertEqual(st["state"], "RUNNING", f"long job ended early: {st}")
+                if st.get("max_bmc_step"):
+                    progress = st["max_bmc_step"]
+                    break
+            self.assertTrue(progress, "background job never reported a BMC step")
+            cancelled = fv_job_cancel(job["job_id"])
+            self.assertEqual(cancelled["state"], "DONE", cancelled)
+            final = fv_job_status(job["job_id"])
+            self.assertEqual(final["result"]["status"], "CANCELLED")
+            self.assertGreaterEqual(final["result"]["max_bmc_step"], progress)
+            self.assertIn("run_id", final["result"])
+
+            # --- M1: solvers must not outlive a killed MCP server process (Windows Job Object) ---
+            if os.name == "nt":
+                pid_file = tmp / "child.pid"
+                child_code = (
+                    "import os,time;open(r'%s','w').write(str(os.getpid()));time.sleep(120)" % pid_file
+                )
+                parent_code = (
+                    "import sys; sys.path.insert(0, r'%s');"
+                    "from fpv_mcp.runner import run_command;"
+                    "run_command([sys.executable, '-c', %r], timeout_sec=200)" % (REPO_ROOT, child_code)
+                )
+                parent = subprocess.Popen([sys.executable, "-c", parent_code])
+                try:
+                    for _ in range(100):
+                        if pid_file.exists() and pid_file.read_text().strip():
+                            break
+                        time.sleep(0.1)
+                    child_pid = int(pid_file.read_text().strip())
+
+                    def alive(pid: int) -> bool:
+                        out = subprocess.run(
+                            ["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True
+                        ).stdout
+                        return str(pid) in out
+
+                    self.assertTrue(alive(child_pid))
+                    parent.kill()  # kills ONLY the parent, like a client tearing down the server
+                    parent.wait(timeout=10)
+                    for _ in range(50):
+                        if not alive(child_pid):
+                            break
+                        time.sleep(0.1)
+                    self.assertFalse(alive(child_pid), "child process survived its killed parent")
+                finally:
+                    if parent.poll() is None:
+                        parent.kill()
+                    if pid_file.exists():
+                        subprocess.run(["taskkill", "/F", "/PID", pid_file.read_text().strip()], capture_output=True)
+        finally:
+            cleanup_all_retained()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_15_deadlock_template_from_skill_reference(self) -> None:
+        """The deadlock pattern in property_patterns.md must work exactly as documented."""
+        import re
+
+        doc = (REPO_ROOT / "skills" / "rtl-fpv-workflow" / "references" / "property_patterns.md").read_text(
+            encoding="utf-8"
+        )
+        m = re.search(r"// BEGIN deadlock-template\n(.*?)// END deadlock-template", doc.replace("\r\n", "\n"), re.S)
+        self.assertIsNotNone(m, "deadlock-template markers not found in property_patterns.md")
+        template = m.group(1)
+
+        tmp = Path(tempfile.mkdtemp(prefix="ai4fpv_test_dl_"))
+        try:
+            dut = tmp / "pipe2.sv"
+            dut.write_text(
+                "module pipe2 #(parameter bit BUG = 1'b0) (\n"
+                "    input  logic clk, input logic rst_n,\n"
+                "    input  logic s_valid, output logic s_ready, input logic [7:0] s_data,\n"
+                "    output logic m_valid, input logic m_ready, output logic [7:0] m_data\n"
+                ");\n"
+                "    logic v1; logic [7:0] d1;\n"
+                "    // BUG: a specific payload waiting in stage 1 behind an empty stage 2 never advances\n"
+                "    wire jam  = BUG && v1 && (d1 == 8'hA5) && !m_valid;\n"
+                "    wire adv2 = (!m_valid || m_ready) && !jam;\n"
+                "    wire adv1 = !v1 || adv2;\n"
+                "    assign s_ready = adv1;\n"
+                "    always_ff @(posedge clk) begin\n"
+                "        if (!rst_n) begin v1 <= 1'b0; m_valid <= 1'b0; end\n"
+                "        else begin\n"
+                "            if (adv2) begin m_valid <= v1; m_data <= d1; end\n"
+                "            if (adv1) begin v1 <= s_valid; d1 <= s_data; end\n"
+                "        end\n"
+                "    end\n"
+                "endmodule\n",
+                encoding="utf-8",
+            )
+            harness = tmp / "fv_pipe2.sv"
+            harness.write_text(
+                "module fv_pipe2 #(parameter bit BUG = 1'b0) (\n"
+                "    input logic clk, input logic rst_n,\n"
+                "    input logic s_valid, input logic [7:0] s_data, input logic m_ready\n"
+                ");\n"
+                "    logic s_ready, m_valid; logic [7:0] m_data;\n"
+                "    pipe2 #(.BUG(BUG)) dut (.*);\n"
+                "    reg f_past_valid = 1'b0;\n"
+                "    always @(posedge clk) f_past_valid <= 1'b1;\n"
+                "    always @(*) if (!f_past_valid) assume (!rst_n);\n"
+                "    always @(posedge clk) if (f_past_valid) assume (rst_n);\n"
+                + template
+                + "endmodule\n",
+                encoding="utf-8",
+            )
+            files = [str(dut), str(harness)]
+            for fe in ("auto", "yosys_sv"):
+                common = dict(files=files, top="fv_pipe2", engine="smtbmc boolector", frontend=fe, keep_traces=False)
+
+                cov = fv_run_sby(**common, mode="cover", depth=12, params={"BUG": 0})
+                self.assertEqual(cov["status"], "PASS", f"[{fe}] covers unreachable on the good design: {cov}")
+                reached = " ".join(c["name"] + c["src"] for c in cov["covers_reached"])
+                self.assertEqual(len(cov["covers_reached"]), 2, f"[{fe}] expected c_pending and c_drained: {reached}")
+
+                good = fv_run_sby(**common, mode="bmc", depth=30, params={"BUG": 0})
+                self.assertEqual(good["status"], "PASS", f"[{fe}] false deadlock on the good design: {good}")
+                self.assertEqual(good["warnings"], [])
+
+                bad = fv_run_sby(**common, mode="bmc", depth=30, params={"BUG": 1})
+                self.assertEqual(bad["status"], "FAIL", f"[{fe}] jammed design was not caught: {bad}")
+                failed = " ".join(str(f) for f in bad["failed_assertions"])
+                self.assertIn("a_no_deadlock", failed)
+                self.assertNotIn("a_acct", failed)
+
+            # The good design is also proved unbounded, so the pattern is usable beyond BMC.
+            proved = fv_prove_per_property(files=files, top="fv_pipe2", params={"BUG": 0})
+            self.assertTrue(proved["all_proved"], f"deadlock template not provable on the good design: {proved}")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_16_client_cancel_and_parallel_jobs(self) -> None:
+        """A cancelled MCP request must stop its solvers; background jobs must run in parallel."""
+        import asyncio
+        import os
+        import subprocess
+        import sys
+        import time
+
+        from fpv_mcp.server import fv_job_cancel, fv_job_status
+
+        tmp = Path(tempfile.mkdtemp(prefix="ai4fpv_test_cx_"))
+        try:
+            sv = tmp / "longrun.sv"
+            sv.write_text(
+                "module longrun(input logic clk, input logic rst);\n"
+                " logic [31:0] c;\n"
+                " always_ff @(posedge clk) if (rst) c <= 0; else c <= c + 1;\n"
+                " reg i = 1'b1; always @(posedge clk) i <= 1'b0;\n"
+                " always @(*) if (i) assume (rst);\n"
+                " always @(posedge clk) if (!rst) a: assert (c != 32'hffffffff);\n"
+                "endmodule\n",
+                encoding="utf-8",
+            )
+            args = dict(files=[str(sv)], top="longrun", mode="bmc", depth=200000, engine="smtbmc boolector",
+                        keep_traces=False)
+
+            # --- Two background jobs make progress at the same time ---
+            jobs = [fv_run_sby(**args, timeout_sec=120, background=True)["job_id"] for _ in range(2)]
+            try:
+                deadline = time.monotonic() + 40
+                both = False
+                while time.monotonic() < deadline and not both:
+                    time.sleep(0.5)
+                    both = all((fv_job_status(j).get("max_bmc_step") or 0) > 0 for j in jobs)
+                self.assertTrue(both, "two background jobs did not both report progress concurrently")
+            finally:
+                for j in jobs:
+                    fv_job_cancel(j)
+            for j in jobs:
+                self.assertEqual(fv_job_status(j)["result"]["status"], "CANCELLED")
+
+            # --- A client that cancels a blocking call must not leave solvers running ---
+            try:
+                from mcp import ClientSession, StdioServerParameters
+                from mcp.client.stdio import stdio_client
+            except ImportError:
+                self.skipTest("mcp client API not available")
+
+            def descendants(root_pid: int) -> list[str]:
+                out = subprocess.run(
+                    ["powershell", "-NoProfile", "-Command",
+                     "Get-CimInstance Win32_Process | ForEach-Object { '{0},{1},{2}' -f $_.ProcessId,$_.ParentProcessId,$_.Name }"],
+                    capture_output=True, text=True,
+                ).stdout.split()
+                kids: dict[str, list[tuple[str, str]]] = {}
+                for row in out:
+                    parts = row.split(",")
+                    if len(parts) == 3:
+                        kids.setdefault(parts[1], []).append((parts[0], parts[2]))
+                found, stack = [], [str(root_pid)]
+                while stack:
+                    for pid, name in kids.get(stack.pop(), []):
+                        found.append(name.lower())
+                        stack.append(pid)
+                return found
+
+            def python_pids() -> set[int]:
+                out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq python.exe", "/NH", "/FO", "CSV"],
+                                     capture_output=True, text=True).stdout
+                return {int(l.split('","')[1]) for l in out.splitlines() if l.startswith('"python')}
+
+            async def scenario() -> tuple[list[str], list[str], float]:
+                before = python_pids()
+                params = StdioServerParameters(
+                    command=sys.executable, args=["-m", "fpv_mcp.server"],
+                    env={**os.environ, "PYTHONPATH": str(REPO_ROOT)},
+                )
+                async with stdio_client(params) as (r, w):
+                    async with ClientSession(r, w) as session:
+                        await session.initialize()
+                        server_pids = python_pids() - before
+                        # Three blocking calls sent together must overlap, not queue.
+                        t0 = time.monotonic()
+                        await asyncio.gather(*[
+                            session.call_tool("fv_run_sby", {**args, "timeout_sec": 6}) for _ in range(3)
+                        ])
+                        together = time.monotonic() - t0
+                        task = asyncio.create_task(session.call_tool("fv_run_sby", {**args, "timeout_sec": 90}))
+                        await asyncio.sleep(5)
+                        running = [n for p in server_pids for n in descendants(p)]
+                        task.cancel()
+                        try:
+                            await task
+                        except BaseException:
+                            pass
+                        await asyncio.sleep(4)
+                        left = [n for p in server_pids for n in descendants(p)]
+                        return running, left, together
+
+            if os.name == "nt":
+                running, left, together = asyncio.run(scenario())
+                solver_names = ("boolector.exe", "yosys-smtbmc.exe", "sby.exe")
+                self.assertTrue(any(n in running for n in solver_names), f"solver never started: {running}")
+                self.assertFalse(any(n in left for n in solver_names), f"solvers survived client cancel: {left}")
+                self.assertLess(together, 14, f"three 6s calls took {together:.1f}s: the server ran them serially")
+        finally:
+            cleanup_all_retained()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

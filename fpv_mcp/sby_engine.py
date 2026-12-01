@@ -1,0 +1,1039 @@
+"""SymbiYosys (SBY) job runner and per-property AIGER+ABC PDR engine."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import re
+import shutil
+import time
+from pathlib import Path
+from typing import Any, Optional, Sequence
+
+from .config import DEFAULT_CONFIG, FPVConfig, to_posix_path
+from .remote import run_remote_bundle
+from .runner import (
+    RunControl,
+    cleanup_workdir,
+    create_isolated_workdir,
+    retain_artifact_dir,
+    run_command,
+)
+from .yosys_utils import (
+    build_probe_and_cutpoint_commands,
+    build_probe_keep_commands,
+    build_read_commands,
+    is_aux_data_file,
+)
+
+
+def _stage_existing_sby(src_sby: Path, workdir: Path) -> tuple[Path, list[str], dict[str, dict[str, Any]]]:
+    """
+    Rewrite an existing .sby into `workdir` with all relative `[files]` paths resolved
+    to absolute POSIX paths so SBY can run with `cwd=workdir` (avoids Windows cross-drive
+    `cd` bugs when repo is on D: and %TEMP% is on C:) without touching the source repo.
+    Also extracts any task names declared under `[tasks]` and parsed `[options]` (`mode`, `depth`)
+    per task (plus `""` for untagged/global options).
+    """
+    text = src_sby.read_text(encoding="utf-8", errors="replace")
+    base_dir = src_sby.parent
+    out_lines: list[str] = []
+    tasks: list[str] = []
+    task_opts: dict[str, dict[str, Any]] = {"": {}}
+    section = ""
+
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        m_sec = re.match(r"^\[([^\]]+)\]\s*$", stripped)
+        if m_sec:
+            section = m_sec.group(1).strip().lower()
+            out_lines.append(raw)
+            continue
+
+        if section == "tasks" and stripped and not stripped.startswith("#"):
+            tname = stripped.split()[0]
+            tasks.append(tname)
+            task_opts.setdefault(tname, {})
+            out_lines.append(raw)
+            continue
+
+        if section == "options" and stripped and not stripped.startswith("#"):
+            m_tag = re.match(r"^([^:]+):\s*(.+)$", stripped)
+            if m_tag:
+                tags = m_tag.group(1).split()
+                opt_body = m_tag.group(2).strip()
+            else:
+                tags = [""]
+                opt_body = stripped
+            parts = opt_body.split()
+            if len(parts) >= 2:
+                key, val = parts[0].lower(), parts[1]
+                for tg in tags:
+                    bucket = task_opts.setdefault(tg, {})
+                    if key == "mode":
+                        bucket["mode"] = val.lower()
+                    elif key == "expect":
+                        bucket["expect"] = val.lower()
+                    elif key == "depth" and val.isdigit():
+                        bucket["depth"] = int(val)
+            out_lines.append(raw)
+            continue
+
+        if section == "files" and stripped and not stripped.startswith("#"):
+            # Handle optional task prefix `tag:` or `tag1 tag2:` before path
+            m_tag = re.match(r"^([^:]+:\s+)(.+)$", raw)
+            if m_tag and not re.match(r"^[A-Za-z]:[/\\]", stripped):
+                prefix, path_part = m_tag.group(1), m_tag.group(2).strip()
+            else:
+                prefix, path_part = "", stripped
+            p = Path(path_part)
+            resolved = p if p.is_absolute() else (base_dir / p).resolve()
+            out_lines.append(f"{prefix}{to_posix_path(resolved)}")
+            continue
+
+        out_lines.append(raw)
+
+    staged = workdir / src_sby.name
+    staged.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+    return staged, tasks, task_opts
+
+
+def _stage_files_unique(
+    files: Sequence[str | Path],
+    aux_files: Optional[Sequence[str | Path]],
+    workdir: Path,
+    notes: Optional[list[str]] = None,
+) -> tuple[list[Path], list[Path], dict[str, Path]]:
+    """
+    Copy HDL files and auxiliary data files (.mem/.hex) into `workdir`, verifying no
+    conflicting duplicate basenames exist.
+    Returns (hdl_local_paths, aux_local_paths, file_map_for_remote).
+    """
+    hdl_local: list[Path] = []
+    aux_local: list[Path] = []
+    file_map: dict[str, Path] = {}
+
+    all_inputs = [(f, False) for f in files] + [(f, True) for f in (aux_files or [])]
+    for f, force_aux in all_inputs:
+        fp = Path(f).resolve()
+        if not fp.exists():
+            raise FileNotFoundError(f"Input file not found: {fp}")
+        if fp.name in file_map and file_map[fp.name] != fp:
+            raise ValueError(
+                f"Duplicate basename '{fp.name}' from different paths: '{file_map[fp.name]}' and '{fp}'."
+            )
+        dest = workdir / fp.name
+        if not dest.exists():
+            is_hdl = not (force_aux or is_aux_data_file(fp))
+            data = fp.read_bytes() if is_hdl else b""
+            if is_hdl and b"\r" in data:
+                # Normalise line endings in the staged copy only. A file saved with doubled
+                # carriage returns (CR CR LF, typically CRLF text re-written in text mode) makes
+                # slang count every line twice, so reported source lines are ~2x the real ones;
+                # a lone CR makes Yosys put the whole file on line 1.
+                broken = b"\r\r\n" in data or b"\r" in data.replace(b"\r\n", b"")
+                if broken and notes is not None:
+                    notes.append(
+                        f"'{fp.name}' has irregular line endings (doubled or lone carriage returns). The staged "
+                        "copy was normalised so reported line numbers match the logical lines; fix the file on "
+                        "disk, because other tools and editors may count its lines differently."
+                    )
+                data = data.replace(b"\r\r\n", b"\n").replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+                dest.write_bytes(data)
+            else:
+                shutil.copy2(fp, dest)
+        file_map[fp.name] = fp
+        if force_aux or is_aux_data_file(fp):
+            if dest not in aux_local:
+                aux_local.append(dest)
+        else:
+            if dest not in hdl_local:
+                hdl_local.append(dest)
+
+    return hdl_local, aux_local, file_map
+
+
+def _parse_sby_output(output: str) -> dict[str, Any]:
+    """Parse structured verdict, depth/frame progress, covers, and failed assertions from SBY output."""
+    status = "ERROR"
+    m_done = re.findall(r"DONE \((PASS|FAIL|ERROR|UNKNOWN|TIMEOUT)", output)
+    if m_done:
+        status = m_done[-1]
+    # SBY's exit code is 0 exactly when the final status is one the task declared with
+    # `expect` (default: pass). `DONE (FAIL, rc=0)` therefore means "failed as expected".
+    m_rc = re.findall(r"DONE \((?:PASS|FAIL|ERROR|UNKNOWN|TIMEOUT), rc=(\d+)\)", output)
+    sby_rc = int(m_rc[-1]) if m_rc else None
+
+    # Track deepest BMC step or PDR frame reached
+    bmc_steps = [int(x) for x in re.findall(r"Checking assertions in step (\d+)", output)]
+    bmc_steps += [int(x) for x in re.findall(r"engine_\d+:\s+(\d+)\s+\+\s*:", output)]
+    pdr_frames = [int(x) for x in re.findall(r"engine_\d+:\s+(\d+)\s+:\s+\d+", output)]
+    induct_steps = [int(x) for x in re.findall(r"Trying induction in step (\d+)", output)]
+
+    covers: list[dict[str, Any]] = []
+    for m in re.finditer(
+        r"Reached cover statement\s+(\S+)\s+at\s+(\S+)\s+in step\s+(\d+)", output
+    ):
+        covers.append({"name": m.group(1), "src": m.group(2), "step": int(m.group(3))})
+    # Also match lowercase variant "reached cover statement ... step N"
+    if not covers:
+        for m in re.finditer(
+            r"reached cover statement\s+(\S+)\s+at\s+(\S+)\s+step\s+(\d+)", output, re.IGNORECASE
+        ):
+            covers.append({"name": m.group(1), "src": m.group(2), "step": int(m.group(3))})
+
+    failed_asserts: list[dict[str, Any]] = []
+    for m in re.finditer(
+        r"Assert failed in\s+(\S+):\s+(\S+)\s+\(([^)]+)\)", output
+    ):
+        failed_asserts.append({"module": m.group(1), "src": m.group(2), "cell": m.group(3)})
+    for m in re.finditer(
+        r"failed assertion\s+(\S+)\s+at\s+(\S+)\s+step\s+(\d+)", output, re.IGNORECASE
+    ):
+        failed_asserts.append({"cell": m.group(1), "src": m.group(2), "step": int(m.group(3))})
+
+    induct_failed = bool(re.search(r"Temporal induction failed|trace_induct\.vcd", output))
+
+    # ABC engines (abc bmc3 / pdr) report a counterexample as a miter frame. SBY then converts
+    # the AIGER witness; if that conversion crashes SBY ends in ERROR even though a real
+    # failure was found, so keep the frame to let the caller report FAIL.
+    abc_cex = [int(x) for x in re.findall(r"Output \d+ of miter .* was asserted in frame (\d+)", output)]
+
+    undriven: list[str] = []
+    for m in re.finditer(r"Warning: Wire (\S+?)\.\\?(\S+?)(?: \[\d+\])? is used but has no driver", output):
+        if m.group(2) not in undriven:
+            undriven.append(m.group(2))
+
+    return {
+        "sby_rc": sby_rc,
+        "abc_cex_frame": abc_cex[-1] if abc_cex else None,
+        "undriven_wires": undriven,
+        "status": status,
+        "max_bmc_step": max(bmc_steps) if bmc_steps else None,
+        "max_pdr_frame": max(pdr_frames) if pdr_frames else None,
+        "max_induct_step": max(induct_steps) if induct_steps else None,
+        "induction_failed": induct_failed,
+        "covers_reached": covers,
+        "max_cover_step": max((c["step"] for c in covers), default=None),
+        "failed_assertions": failed_asserts,
+    }
+
+
+_SBY_PREFIX_RE = re.compile(r"^SBY\s+\d+:\d+:\d+\s+\[[^\]]*\]\s+")
+_SBY_STEP_RE = re.compile(
+    r"(Checking assumptions|Checking assertions|Trying induction|Checking cover reachability|"
+    r"Skipping) in step \d+|^engine_\d+(\.\w+)?:\s+\d+\s+[+:]"
+)
+_SBY_WORKDIR_RE = re.compile(r"(?:[A-Za-z]:)?[\\/][^\s\"'&]*?ai4fpv_[0-9a-z_]+")
+_SBY_NOISE_RE = re.compile(r"^(Copy '|Removing directory|Writing '|Moving directory)")
+_SBY_KEY_RE = re.compile(
+    r"ERROR|Warning|Assert failed|failed assertion|Reached cover|Unreached cover|asserted in frame|"
+    r"DONE \(|summary:|Traceback|Error",
+)
+
+
+def condense_sby_log(output: str, max_lines: int = 30, *, failed: bool = False) -> str:
+    """
+    Shrink raw SBY output for an LLM context window.
+
+    Drops the per-line `SBY hh:mm:ss [<temp dir>]` prefix and file-copy bookkeeping, collapses
+    the per-step progress lines to the last two of each run, reports each undriven wire once
+    instead of once per bit, and returns the last `max_lines` lines. For non-PASS runs the
+    ERROR / Warning / assertion lines from anywhere in the log are listed first.
+    """
+    cleaned: list[str] = []
+    step_run: list[str] = []
+    seen_undriven: set[str] = set()
+
+    def flush_steps() -> None:
+        if len(step_run) > 2:
+            cleaned.append(f"... ({len(step_run) - 2} step progress lines omitted)")
+        cleaned.extend(step_run[-2:])
+        step_run.clear()
+
+    for raw in output.splitlines():
+        line = _SBY_PREFIX_RE.sub("", raw.rstrip())
+        if not line.strip() or _SBY_NOISE_RE.match(line):
+            continue
+        line = _SBY_WORKDIR_RE.sub("<work>", line)
+        m_drv = re.search(r"Wire (\S+?)(?: \[\d+\])? is used but has no driver", line)
+        if m_drv:
+            if m_drv.group(1) in seen_undriven:
+                continue
+            seen_undriven.add(m_drv.group(1))
+            line = re.sub(r" \[\d+\] is used", " is used", line)
+        if _SBY_STEP_RE.search(line):
+            step_run.append(line)
+            continue
+        flush_steps()
+        cleaned.append(line)
+    flush_steps()
+
+    n = max(1, int(max_lines))
+    tail = cleaned[-n:]
+    if not failed or len(cleaned) <= n:
+        return "\n".join(tail)
+    head_region = cleaned[:-n]
+    key: list[str] = []
+    for line in head_region:
+        if _SBY_KEY_RE.search(line) and line not in key:
+            key.append(line)
+    parts: list[str] = []
+    if key:
+        parts.append("--- key lines from earlier in the log ---")
+        parts.extend(key[:40])
+        if len(key) > 40:
+            parts.append(f"... ({len(key) - 40} more key lines omitted)")
+    parts.append(f"--- last {len(tail)} lines ---")
+    parts.extend(tail)
+    return "\n".join(parts)
+
+
+def generate_sby_text(
+    files: Sequence[str | Path],
+    top: str,
+    *,
+    aux_files: Optional[Sequence[str | Path]] = None,
+    mode: str = "bmc",
+    depth: int = 20,
+    engine: str = "smtbmc bitwuzla",
+    frontend: str = "auto",
+    defines: Optional[Sequence[str]] = None,
+    include_dirs: Optional[Sequence[str | Path]] = None,
+    params: Optional[dict[str, Any]] = None,
+    probes: Optional[dict[str, str]] = None,
+    post_mem_probes: Optional[dict[str, str]] = None,
+    cutpoints: Optional[Sequence[str]] = None,
+    async2sync: bool = False,
+    multiclock: bool = False,
+    expect: Optional[str] = None,
+    timeout_sec: Optional[int] = None,
+    skip: Optional[int] = None,
+    write_vcd: bool = True,
+    extra_options: Optional[Sequence[str]] = None,
+    use_basenames: bool = True,
+    resolve_local_engine: bool = True,
+    config: FPVConfig = DEFAULT_CONFIG,
+) -> tuple[str, str]:
+    """Generate a clean SymbiYosys .sby specification text. Returns (resolved_frontend, sby_text)."""
+    if mode not in ("bmc", "prove", "cover", "live"):
+        raise ValueError(f"Unsupported SBY mode: {mode}")
+    if skip is not None and mode not in ("bmc", "cover"):
+        raise ValueError("`skip` is only supported by SBY in bmc and cover modes.")
+    managed = {"mode", "depth", "multiclock", "expect", "timeout", "skip", "vcd"}
+    for opt in extra_options or ():
+        key = opt.split()[0] if opt.split() else ""
+        if not key or "\n" in opt or "[" in opt:
+            raise ValueError(f"Invalid extra SBY option line: {opt!r}")
+        if key in managed:
+            raise ValueError(f"SBY option '{key}' has a dedicated parameter; do not pass it in extra_options.")
+
+    resolved_fe, read_lines = build_read_commands(
+        files,
+        top=top,
+        frontend=frontend,
+        defines=defines,
+        include_dirs=include_dirs,
+        params=params,
+        formal=True,
+        use_basenames=use_basenames,
+        config=config,
+    )
+
+    options_lines = [f"mode {mode}", f"depth {int(depth)}"]
+    if multiclock:
+        options_lines.append("multiclock on")
+    if expect:
+        options_lines.append(f"expect {expect}")
+    if timeout_sec:
+        options_lines.append(f"timeout {int(timeout_sec)}")
+    if skip is not None:
+        options_lines.append(f"skip {int(skip)}")
+    if not write_vcd:
+        options_lines.append("vcd off")
+    options_lines.extend(str(o).strip() for o in (extra_options or ()))
+
+    script_lines = list(read_lines)
+    script_lines.extend(build_probe_keep_commands(top, probes=probes, post_mem_probes=post_mem_probes))
+    script_lines.append(f"prep -top {top}")
+
+    pre_probes, post_probes = build_probe_and_cutpoint_commands(
+        top, probes=probes, post_mem_probes=post_mem_probes, cutpoints=cutpoints
+    )
+    if pre_probes or post_probes or async2sync:
+        script_lines.append("flatten")
+        script_lines.extend(pre_probes)
+        if async2sync:
+            script_lines.append("async2sync")
+        if post_probes:
+            script_lines.append("opt -fast")
+            script_lines.append("memory_map")
+            script_lines.extend(post_probes)
+
+    all_sby_files = list(files) + list(aux_files or [])
+    seen_f: set[str] = set()
+    file_lines: list[str] = []
+    for f in all_sby_files:
+        entry = to_posix_path(f) if not use_basenames else Path(f).name
+        if entry not in seen_f:
+            seen_f.add(entry)
+            file_lines.append(entry)
+
+    eff_engine = config.resolve_smt_engine(engine) if resolve_local_engine else engine
+    sby_text = (
+        "[options]\n"
+        + "\n".join(options_lines)
+        + "\n\n[engines]\n"
+        + eff_engine
+        + "\n\n[script]\n"
+        + "\n".join(script_lines)
+        + "\n\n[files]\n"
+        + "\n".join(file_lines)
+        + "\n"
+    )
+    return resolved_fe, sby_text
+
+
+def run_sby(
+    *,
+    sby_file: Optional[str | Path] = None,
+    task: Optional[str] = None,
+    files: Optional[Sequence[str | Path]] = None,
+    aux_files: Optional[Sequence[str | Path]] = None,
+    top: Optional[str] = None,
+    mode: str = "bmc",
+    depth: int = 20,
+    engine: str = "smtbmc bitwuzla",
+    frontend: str = "auto",
+    defines: Optional[Sequence[str]] = None,
+    include_dirs: Optional[Sequence[str | Path]] = None,
+    params: Optional[dict[str, Any]] = None,
+    probes: Optional[dict[str, str]] = None,
+    post_mem_probes: Optional[dict[str, str]] = None,
+    cutpoints: Optional[Sequence[str]] = None,
+    async2sync: bool = False,
+    multiclock: bool = False,
+    expect: Optional[str] = None,
+    required_min_depth: Optional[int] = None,
+    timeout_sec: int = 300,
+    target: str = "local",
+    ssh_host: Optional[str] = None,
+    keep_traces: bool = True,
+    skip: Optional[int] = None,
+    extra_options: Optional[Sequence[str]] = None,
+    log_lines: int = 30,
+    control: Optional[RunControl] = None,
+    config: FPVConfig = DEFAULT_CONFIG,
+) -> dict[str, Any]:
+    """
+    Execute an SBY formal verification job either from an existing .sby file or from
+    structured parameters. Runs in an isolated workspace with hard process-tree timeout.
+
+    `skip` (bmc/cover only) and `extra_options` add lines to the generated `[options]` section.
+    `keep_traces=False` also turns SBY's VCD writing off (`vcd off`). SBY still writes its
+    testbench / constraint / witness files; those cannot be disabled through SBY options.
+    """
+    if not sby_file and (not files or not top):
+        raise ValueError("Provide either sby_file OR both files and top.")
+    if sby_file and (skip is not None or extra_options):
+        raise ValueError("`skip` / `extra_options` only apply to declarative runs; edit the .sby file instead.")
+
+    workdir = create_isolated_workdir("ai4fpv_sby_")
+    if control is not None:
+        control.workdir = workdir
+    stage_notes: list[str] = []
+    retain = False
+    try:
+        resolved_fe = frontend
+        eff_mode = mode
+        declared_expect: Optional[str] = expect
+        expect_known = True
+        eff_depth: Optional[int] = depth
+        eff_engine = config.resolve_smt_engine(engine) if target == "local" else engine
+        if sby_file:
+            src_sby = Path(sby_file).resolve()
+            if not src_sby.exists():
+                raise FileNotFoundError(f"SBY file not found: {src_sby}")
+            if target == "testhost":
+                raise ValueError(
+                    "For remote 'testhost' execution, pass structured files+top so the minimal bundle can be shipped cleanly."
+                )
+            # Stage .sby into workdir with absolute [files] paths so cwd and out_dir share the same drive on Windows
+            staged_sby, declared_tasks, task_opts = _stage_existing_sby(src_sby, workdir)
+            executed_sby_text = staged_sby.read_text(encoding="utf-8", errors="replace")
+            base_opts = task_opts.get("", {})
+            active_task = task or (declared_tasks[0] if len(declared_tasks) == 1 else "")
+            sel_opts = {**base_opts, **task_opts.get(active_task, {})}
+            eff_mode = sel_opts.get("mode", task or "sby_file")
+            eff_depth = sel_opts.get("depth")
+            declared_expect = sel_opts.get("expect")
+            # Several tasks run in one go print several DONE lines; no single expectation applies.
+            expect_known = bool(task) or len(declared_tasks) <= 1
+
+            out_dir = workdir / "sby_out"
+            if task:
+                cmd = [config.tool_path("sby"), "-f", "-d", str(out_dir), str(staged_sby), task]
+                trace_root = out_dir
+            elif len(declared_tasks) > 1:
+                # Multi-task .sby without a specific task requires --prefix instead of -d
+                prefix_dir = workdir / "sby_tasks"
+                prefix_dir.mkdir(parents=True, exist_ok=True)
+                cmd = [config.tool_path("sby"), "-f", "--prefix", str(prefix_dir / "t"), str(staged_sby)]
+                trace_root = prefix_dir
+            else:
+                cmd = [config.tool_path("sby"), "-f", "-d", str(out_dir), str(staged_sby)]
+                trace_root = out_dir
+            res = run_command(cmd, cwd=workdir, timeout_sec=timeout_sec, config=config, control=control)
+            traces = _collect_traces(trace_root)
+        else:
+            hdl_local, aux_local, file_map = _stage_files_unique(files or [], aux_files, workdir, stage_notes)
+
+            resolved_fe, sby_text = generate_sby_text(
+                hdl_local,
+                top=top or "",
+                aux_files=aux_local,
+                mode=mode,
+                depth=depth,
+                engine=engine,
+                frontend=frontend,
+                defines=defines,
+                include_dirs=include_dirs,
+                params=params,
+                probes=probes,
+                post_mem_probes=post_mem_probes,
+                cutpoints=cutpoints,
+                async2sync=async2sync,
+                multiclock=multiclock,
+                expect=expect,
+                timeout_sec=timeout_sec,
+                skip=skip,
+                write_vcd=keep_traces,
+                extra_options=extra_options,
+                use_basenames=True,
+                resolve_local_engine=(target == "local"),
+                config=config,
+            )
+            gen_sby = workdir / "job.sby"
+            gen_sby.write_text(sby_text, encoding="utf-8")
+            executed_sby_text = sby_text
+            file_map["job.sby"] = gen_sby
+
+            if target == "testhost":
+                remote_res = run_remote_bundle(
+                    file_map,
+                    "sby -f -d sby_out job.sby",
+                    ssh_host=ssh_host,
+                    timeout_sec=timeout_sec,
+                    fetch_vcds=keep_traces,
+                    config=config,
+                )
+                res = remote_res.run
+                traces = remote_res.fetched_traces
+            else:
+                out_dir = workdir / "sby_out"
+                cmd = [config.tool_path("sby"), "-f", "-d", str(out_dir), str(gen_sby)]
+                res = run_command(cmd, cwd=workdir, timeout_sec=timeout_sec, config=config, control=control)
+                traces = _collect_traces(out_dir)
+
+        parsed = _parse_sby_output(res.combined_output)
+        warnings: list[str] = list(stage_notes)
+        if res.timed_out:
+            parsed["status"] = "TIMEOUT"
+        elif control is not None and control.cancelled:
+            parsed["status"] = "CANCELLED"
+        elif parsed["status"] == "ERROR" and parsed["abc_cex_frame"] is not None:
+            # A real counterexample was found; only SBY's witness post-processing failed.
+            parsed["status"] = "FAIL"
+            warnings.append(
+                f"The ABC engine found a counterexample at frame {parsed['abc_cex_frame']}, but SBY failed while "
+                "converting the AIGER witness, so no VCD and no failing-assertion name are available. (Known "
+                "`yosys-witness aiw2yw` defect: it crashes when the witness contains an AIGER input that has no "
+                "entry in the signal map.) The counterexample itself is valid for the checked model. "
+                f"Re-run with engine='smtbmc bitwuzla' and depth={parsed['abc_cex_frame'] + 2} to obtain the trace "
+                "and identify which assertion fails."
+            )
+
+        # `status` is always what the engines found. Whether that is the outcome the task asked
+        # for (`expect fail` reachability checks end in FAIL on success) is reported separately,
+        # from SBY's own exit code, so a caller never has to guess from `status` alone.
+        expected_status = (declared_expect or "pass").lower()
+        expectation_met: Optional[bool] = None
+        if expect_known and parsed["sby_rc"] is not None and parsed["status"] not in ("TIMEOUT", "CANCELLED"):
+            expectation_met = parsed["sby_rc"] == 0
+        status_note: Optional[str] = None
+        if expectation_met and parsed["status"] != "PASS":
+            status_note = (
+                f"{parsed['status']} is the outcome this task declared with `expect {expected_status}` "
+                "(SBY exit code 0): the check succeeded. It is not an unexpected failure."
+            )
+        elif expectation_met is False and parsed["status"] == "PASS":
+            status_note = (
+                f"PASS, but the task declared `expect {expected_status}` (SBY exit code "
+                f"{parsed['sby_rc']}): the expected failure / reachability did NOT occur."
+            )
+
+        bound = {k.split("[")[0].strip() for k in {**(probes or {}), **(post_mem_probes or {})}}
+        unbound = [w for w in parsed["undriven_wires"] if w not in bound]
+        if unbound:
+            warnings.append(
+                f"Undriven wire(s) {unbound} are read by the design but have no driver and are not bound by "
+                "`probes` / `post_mem_probes`. Formal treats them as FREE inputs that may change every cycle, "
+                "which can produce false failures or vacuous passes. Bind every declared probe wire."
+            )
+
+        # Retain only lightweight VCD traces in a dedicated small dir; remove bulky solver artifacts
+        final_traces: list[str] = []
+        if keep_traces and traces:
+            if target == "testhost":
+                final_traces = traces
+            else:
+                trace_dir = retain_artifact_dir(create_isolated_workdir("ai4fpv_cex_"))
+                for t in traces:
+                    src_t = Path(t)
+                    dst_t = trace_dir / src_t.name
+                    shutil.copy2(src_t, dst_t)
+                    final_traces.append(str(dst_t))
+
+        # For non-PASS runs keep the complete raw log next to the traces instead of in the reply.
+        log_file: Optional[str] = None
+        if keep_traces and target != "testhost" and parsed["status"] != "PASS":
+            if not final_traces:
+                trace_dir = retain_artifact_dir(create_isolated_workdir("ai4fpv_cex_"))
+            try:
+                log_path = trace_dir / "sby_full.log"
+                log_path.write_text(res.combined_output, encoding="utf-8", errors="replace")
+                log_file = str(log_path)
+            except OSError:
+                log_file = None
+
+        if (
+            eff_mode == "bmc"
+            and required_min_depth is not None
+            and parsed["status"] == "PASS"
+            and eff_depth is not None
+            and eff_depth <= required_min_depth
+        ):
+            warnings.append(
+                f"BMC depth ({eff_depth}, max checked step {eff_depth - 1}) does not exceed required_min_depth/max_cover_step "
+                f"({required_min_depth}); assertions may pass vacuously before cover fires. Use depth >= {required_min_depth + 1}."
+            )
+        if eff_mode == "cover" and parsed["status"] == "PASS" and not parsed["covers_reached"]:
+            warnings.append("Cover mode returned PASS but no cover step line was parsed; verify cover statements exist.")
+
+        log_tail = condense_sby_log(res.combined_output, log_lines, failed=parsed["status"] != "PASS")
+        return {
+            "cex_step": parsed["abc_cex_frame"],
+            "log_file": log_file,
+            "status": parsed["status"],
+            "expected_status": expected_status,
+            "expectation_met": expectation_met,
+            "status_note": status_note,
+            "target": target,
+            "frontend": resolved_fe,
+            "mode": eff_mode,
+            "depth": eff_depth,
+            "engine": eff_engine if not sby_file else "from_sby",
+            "elapsed_sec": res.elapsed_sec,
+            "timed_out": res.timed_out,
+            "max_bmc_step": parsed["max_bmc_step"],
+            "max_pdr_frame": parsed["max_pdr_frame"],
+            "max_induct_step": parsed["max_induct_step"],
+            "induction_failed": parsed["induction_failed"],
+            "covers_reached": parsed["covers_reached"],
+            "max_cover_step": parsed["max_cover_step"],
+            "failed_assertions": parsed["failed_assertions"],
+            "trace_files": final_traces,
+            "warnings": warnings,
+            "generated_sby": executed_sby_text,
+            "log_tail": log_tail,
+        }
+    finally:
+        if not retain:
+            cleanup_workdir(workdir)
+
+
+def _collect_traces(out_dir: Path) -> list[str]:
+    if not out_dir.exists():
+        return []
+    found = sorted(out_dir.rglob("*.vcd"))
+    return [str(p) for p in found if p.is_file() and p.stat().st_size <= 25 * 1024 * 1024]
+
+
+def _normalize_ywa_assert_name(meta: Any) -> str:
+    if isinstance(meta, dict):
+        path_parts = meta.get("path", [])
+        return ".".join(str(x).lstrip("\\") for x in path_parts) if isinstance(path_parts, list) else str(meta)
+    if isinstance(meta, list):
+        return ".".join(str(x).lstrip("\\") for x in meta)
+    return str(meta).lstrip("\\")
+
+
+def _load_assert_sources(props_json: Path) -> dict[str, str]:
+    """
+    Map assertion cell name -> `file:line` from the `write_json -selected` side table.
+    Purely informational: any problem reading it yields an empty map, never a failed proof.
+    """
+    try:
+        data = json.loads(props_json.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    out: dict[str, str] = {}
+    for mod in (data.get("modules") or {}).values():
+        for cell_name, cell in (mod.get("cells") or {}).items():
+            src = str((cell.get("attributes") or {}).get("src") or "")
+            # "file.sv:12.5-12.40" (optionally several, "|"-separated) -> "file.sv:12"
+            m = re.match(r"(.+?):(\d+)", src.split("|")[0].strip())
+            if m:
+                out[cell_name.lstrip("\\")] = f"{Path(m.group(1)).name}:{m.group(2)}"
+    return out
+
+
+def _run_abc_property(
+    target_aig: Path,
+    idx: int,
+    subcmd: str,
+    cwd: Path,
+    timeout_sec: int,
+    config: FPVConfig,
+) -> tuple[str, float, Optional[int], Optional[int]]:
+    abc_cmd = (
+        f"read_aiger {to_posix_path(target_aig)}; "
+        f"cone -O {idx} -R 1; scleanup; print_stats; {subcmd}"
+    )
+    t0 = time.monotonic()
+    r = run_command(
+        [config.tool_path("yosys-abc"), "-c", abc_cmd],
+        cwd=cwd,
+        timeout_sec=timeout_sec,
+        config=config,
+    )
+    out = r.combined_output
+    elapsed = round(time.monotonic() - t0, 3)
+
+    frames = re.findall(r"^\s*(\d+)\s*:", out, re.MULTILINE)
+    last_frame = int(frames[-1]) if frames else None
+    cex_frame_m = re.search(r"Output \d+ of miter .* was asserted in frame (\d+)", out)
+    cex_frame = int(cex_frame_m.group(1)) if cex_frame_m else None
+
+    if r.timed_out:
+        verdict = "TIMEOUT"
+    elif re.search(r"Property proved|Networks are equivalent", out):
+        verdict = "PROVED"
+    elif re.search(r"Output .* was asserted|Property DISPROVED|Networks are not equivalent", out):
+        verdict = "DISPROVED"
+    elif re.search(r"lat\s*=\s*0\s+and\s*=\s*0", out) or "Does not work for combinational networks" in out:
+        # Combinational or constant-simplified cone: confirm via ABC `sat` so a constant-1
+        # bad state is never misclassified as TRIVIAL_PROVED.
+        sat_cmd = (
+            f"read_aiger {to_posix_path(target_aig)}; "
+            f"cone -O {idx} -R 1; scleanup; sat"
+        )
+        r_sat = run_command(
+            [config.tool_path("yosys-abc"), "-c", sat_cmd],
+            cwd=cwd,
+            timeout_sec=min(timeout_sec, 60),
+            config=config,
+        )
+        sat_out = r_sat.combined_output
+        if "UNSATISFIABLE" in sat_out:
+            verdict = "TRIVIAL_PROVED" if re.search(r"lat\s*=\s*0\s+and\s*=\s*0", out) else "PROVED"
+        elif "SATISFIABLE" in sat_out:
+            verdict = "DISPROVED"
+            cex_frame = 0
+        else:
+            verdict = "UNDECIDED"
+    elif "UNDECIDED" in out:
+        verdict = "UNDECIDED"
+    else:
+        verdict = "ERROR"
+    return verdict, elapsed, last_frame, cex_frame
+
+
+def _run_pono_property(
+    btor_path: Path,
+    btor_idx: int,
+    engine_opt: str,
+    cwd: Path,
+    timeout_sec: int,
+    config: FPVConfig,
+) -> tuple[str, float]:
+    if not btor_path.exists():
+        return "ERROR", 0.0
+    t0 = time.monotonic()
+    r = run_command(
+        [config.tool_path("pono"), "-e", engine_opt, "-p", str(btor_idx), str(btor_path)],
+        cwd=cwd,
+        timeout_sec=timeout_sec,
+        config=config,
+    )
+    elapsed = round(time.monotonic() - t0, 3)
+    lines = [ln.strip().lower() for ln in r.combined_output.splitlines() if ln.strip()]
+    if r.timed_out:
+        return "TIMEOUT", elapsed
+    if "unsat" in lines:
+        return "PROVED", elapsed
+    if "sat" in lines:
+        return "DISPROVED", elapsed
+    return "UNDECIDED", elapsed
+
+
+def prove_per_property(
+    files: Sequence[str | Path],
+    top: str,
+    *,
+    aux_files: Optional[Sequence[str | Path]] = None,
+    frontend: str = "auto",
+    defines: Optional[Sequence[str]] = None,
+    include_dirs: Optional[Sequence[str | Path]] = None,
+    params: Optional[dict[str, Any]] = None,
+    probes: Optional[dict[str, str]] = None,
+    post_mem_probes: Optional[dict[str, str]] = None,
+    cutpoints: Optional[Sequence[str]] = None,
+    async2sync: bool = False,
+    per_property_timeout_sec: int = 120,
+    max_workers: Optional[int] = None,
+    property_indices: Optional[Sequence[int]] = None,
+    fallback_engines: Optional[Sequence[str]] = ("abc dprove", "pono ic3bits"),
+    config: FPVConfig = DEFAULT_CONFIG,
+) -> dict[str, Any]:
+    """
+    Decompose a multi-assertion design into ONE folded AIGER (+ optional BTOR) model via a single
+    Yosys elaboration, then prove each assertion independently in parallel with ABC:
+      `cone -O k -R 1; scleanup; pdr`.
+    For any assertion that returns UNDECIDED or TIMEOUT under `abc pdr`, automatically escalates
+    that single assertion through `fallback_engines` (default: `("abc dprove", "pono ic3bits")`).
+    """
+    workdir = create_isolated_workdir("ai4fpv_pp_")
+    try:
+        hdl_local, _aux_local, _fmap = _stage_files_unique(files, aux_files, workdir)
+
+        fb_list = [e.strip().lower() for e in (fallback_engines or []) if e and e.strip()]
+        need_btor = any(e.startswith("pono") for e in fb_list)
+
+        # Step 1: Direct single Yosys elaboration -> AIGER + .ywa (and optional BTOR + btor .ywa)
+        resolved_fe, read_lines = build_read_commands(
+            hdl_local,
+            top=top,
+            frontend=frontend,
+            defines=defines,
+            include_dirs=include_dirs,
+            params=params,
+            formal=True,
+            use_basenames=True,
+            config=config,
+        )
+        pre_p, post_p = build_probe_and_cutpoint_commands(
+            top,
+            probes=probes,
+            post_mem_probes=post_mem_probes,
+            cutpoints=cutpoints,
+        )
+
+        out_dir = workdir / "pp_work"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        aig_ys = workdir / "design_aiger_pp.ys"
+        aig_path = out_dir / "design_pp.aig"
+        ywa_path = out_dir / "design_pp.ywa"
+        props_json = out_dir / "design_pp_props.json"
+        btor_path = out_dir / "design_pp.btor"
+        btor_ywa_path = out_dir / "design_pp_btor.ywa"
+
+        btor_export_lines = (
+            [
+                "dffunmap",
+                "setundef -anyseq",
+                "opt_clean",
+                f"write_btor -ywmap {to_posix_path(btor_ywa_path)} {to_posix_path(btor_path)}",
+            ]
+            if need_btor
+            else []
+        )
+
+        # Flatten BEFORE probes/cutpoints so hierarchical flattened wire names exist in `top`.
+        # async2sync is required to lower edge-triggered $check cells emitted by slang/SV into AIGER.
+        # `delete -output` removes regular top-level output ports before BTOR/AIGER export (matching
+        # SBY's own aiger backend), ensuring PO index k corresponds 1:1 to .ywa `asserts[k]`.
+        ys_lines = list(read_lines) + [
+            *build_probe_keep_commands(top, probes=probes, post_mem_probes=post_mem_probes),
+            f"prep -top {top}",
+            "flatten",
+            *pre_p,
+            "async2sync",
+            "chformal -lower",
+            "chformal -live -fair -cover -remove",
+            "delete -output",
+            "opt_clean",
+            "memory_map",
+            *post_p,
+            "opt -fast",
+            *btor_export_lines,
+            "techmap",
+            "opt -fast",
+            "dffunmap",
+            "setundef -anyseq",
+            "aigmap",
+            "opt_clean",
+            f"write_aiger -zinit -ywmap {to_posix_path(ywa_path)} {to_posix_path(aig_path)}",
+            # Side table only: source location of every assertion cell, keyed by the same cell names
+            # the .ywa map uses. Unlabelled assertions get frontend-generated names (`$18` under
+            # slang) that say nothing about where they are. The design itself is not touched --
+            # `rename -src` was tried and crashes Yosys on real slang-elaborated designs.
+            "select t:$assert",
+            f"write_json -selected {to_posix_path(props_json)}",
+            "select -clear",
+        ]
+        aig_ys.write_text("\n".join(ys_lines) + "\n", encoding="utf-8")
+
+        r2 = run_command(
+            [config.tool_path("yosys"), "-q", "-s", str(aig_ys)],
+            cwd=workdir,
+            timeout_sec=240,
+            config=config,
+        )
+        if r2.returncode != 0 or not aig_path.exists() or not ywa_path.exists():
+            return {
+                "ok": False,
+                "stage": "yosys_aiger_export",
+                "frontend": resolved_fe,
+                "error": r2.combined_output[-3000:],
+            }
+
+        # Fold constraints (assumes + init) into every bad-state output using ABC `fold`.
+        # Fail-closed if `fold` fails: silently falling back to the unfolded AIGER would drop assumes.
+        folded_aig = out_dir / "design_pp_fold.aig"
+        fold_res = run_command(
+            [
+                config.tool_path("yosys-abc"),
+                "-c",
+                f"read_aiger {to_posix_path(aig_path)}; fold; write_aiger {to_posix_path(folded_aig)}",
+            ],
+            cwd=out_dir,
+            timeout_sec=120,
+            config=config,
+        )
+        if fold_res.returncode != 0 or not folded_aig.exists():
+            return {
+                "ok": False,
+                "stage": "abc_fold",
+                "frontend": resolved_fe,
+                "error": (
+                    "ABC `fold` failed while folding assumes/constraints into AIGER bad states; "
+                    "aborting (fail-closed) rather than dropping constraints.\n"
+                    + fold_res.combined_output[-2000:]
+                ),
+            }
+        target_aig = folded_aig
+
+        # Parse .ywa JSON map to enumerate assert outputs in exact AIGER output order
+        ywa = json.loads(ywa_path.read_text(encoding="utf-8"))
+        assert_list = ywa.get("asserts", [])
+        if not assert_list:
+            return {
+                "ok": True,
+                "frontend": resolved_fe,
+                "total_properties": 0,
+                "summary": {},
+                "properties": [],
+                "message": "No active assertions remained after Yosys elaboration (all trivially constant or none present).",
+            }
+
+        # Build name -> btor property index map when BTOR was exported
+        btor_idx_by_name: dict[str, int] = {}
+        if need_btor and btor_ywa_path.exists():
+            btor_ywa = json.loads(btor_ywa_path.read_text(encoding="utf-8"))
+            for b_idx, b_meta in enumerate(btor_ywa.get("asserts", [])):
+                btor_idx_by_name[_normalize_ywa_assert_name(b_meta)] = b_idx
+
+        src_by_name = _load_assert_sources(props_json)
+
+        indices = list(range(len(assert_list)))
+        if property_indices is not None:
+            indices = [i for i in property_indices if 0 <= i < len(assert_list)]
+
+        workers = max_workers or config.max_local_workers
+
+        def _solve_one(idx: int) -> dict[str, Any]:
+            prop_name = _normalize_ywa_assert_name(assert_list[idx])
+            verdict, elapsed, last_frame, cex_frame = _run_abc_property(
+                target_aig, idx, "pdr", out_dir, per_property_timeout_sec, config
+            )
+            engine_used = "abc pdr"
+            attempts: list[dict[str, Any]] = [
+                {"engine": "abc pdr", "verdict": verdict, "elapsed_sec": elapsed}
+            ]
+
+            if verdict in ("UNDECIDED", "TIMEOUT") and fb_list:
+                for fb in fb_list:
+                    if fb in ("abc dprove", "dprove"):
+                        v2, e2, lf2, cf2 = _run_abc_property(
+                            target_aig,
+                            idx,
+                            f"dprove -v -T {int(per_property_timeout_sec)}",
+                            out_dir,
+                            per_property_timeout_sec,
+                            config,
+                        )
+                        attempts.append({"engine": "abc dprove", "verdict": v2, "elapsed_sec": e2})
+                        elapsed = round(elapsed + e2, 3)
+                        if v2 in ("PROVED", "DISPROVED", "TRIVIAL_PROVED"):
+                            verdict, engine_used = v2, "abc dprove"
+                            last_frame = lf2 if lf2 is not None else last_frame
+                            cex_frame = cf2 if cf2 is not None else cex_frame
+                            break
+                    elif fb.startswith("pono"):
+                        parts = fb.split()
+                        p_eng = parts[1] if len(parts) > 1 else "ic3bits"
+                        b_idx = btor_idx_by_name.get(prop_name, idx)
+                        v2, e2 = _run_pono_property(
+                            btor_path, b_idx, p_eng, out_dir, per_property_timeout_sec, config
+                        )
+                        label = f"pono {p_eng}"
+                        attempts.append({"engine": label, "verdict": v2, "elapsed_sec": e2})
+                        elapsed = round(elapsed + e2, 3)
+                        if v2 in ("PROVED", "DISPROVED"):
+                            verdict, engine_used = v2, label
+                            break
+
+            item: dict[str, Any] = {
+                "index": idx,
+                "property": prop_name,
+                "src": src_by_name.get(prop_name),
+                "verdict": verdict,
+                "engine_used": engine_used,
+                "elapsed_sec": elapsed,
+                "last_frame": last_frame,
+                "cex_frame": cex_frame,
+            }
+            if len(attempts) > 1:
+                item["attempts"] = attempts
+            return item
+
+        results: list[dict[str, Any]] = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(_solve_one, idx) for idx in indices]
+            for fut in concurrent.futures.as_completed(futures):
+                results.append(fut.result())
+
+        results.sort(key=lambda x: x["index"])
+        counts: dict[str, int] = {}
+        for item in results:
+            counts[item["verdict"]] = counts.get(item["verdict"], 0) + 1
+
+        all_proved = bool(results) and all(
+            item["verdict"] in ("PROVED", "TRIVIAL_PROVED") for item in results
+        )
+
+        return {
+            "ok": True,
+            "all_proved": all_proved,
+            "frontend": resolved_fe,
+            "top": top,
+            "total_properties": len(results),
+            "workers": workers,
+            "per_property_timeout_sec": per_property_timeout_sec,
+            "summary": counts,
+            "properties": results,
+            "generated_ys": "\n".join(ys_lines) + "\n",
+        }
+    finally:
+        cleanup_workdir(workdir)
