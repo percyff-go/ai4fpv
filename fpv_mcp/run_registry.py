@@ -192,12 +192,27 @@ class RunRegistry:
                             "run_id": rid,
                             "name": p.get("property") or p.get("name") or f"prop_{p.get('index')}",
                             "src": p.get("src"),
-                            "mode": p.get("engine_used", "abc pdr"),
+                            "mode": p.get("engine_used", "abc pdr")
+                            + (" (proved assertions as constraints)" if p.get("reuse_round") else ""),
                             "status": p.get("verdict", "UNKNOWN"),
                             "depth_or_time": f"{p.get('elapsed_sec', '-')}s"
                             + (f" (cex@{p['cex_frame']})" if p.get("cex_frame") is not None else ""),
                         }
                     )
+            elif tool == "fv_verify_certificate":
+                status = res.get("status") or ("ERROR" if not res.get("ok", True) else "UNKNOWN")
+                detail = res.get("failed_obligation")
+                rows.append(
+                    {
+                        "run_id": rid,
+                        "name": res.get("property") or "certificate",
+                        "src": res.get("src"),
+                        "mode": f"certificate `{res.get('invariant', '?')}` + {len(res.get('step_lemmas') or [])} "
+                        f"step lemma(s), {res.get('solver', 'smt')}",
+                        "status": status + (f" (at: {detail})" if detail and status != "PROVED" else ""),
+                        "depth_or_time": f"warmup={res.get('warmup', '-')}, {res.get('elapsed_sec', '-')}s",
+                    }
+                )
             elif tool in ("fv_run_sec_rtl", "fv_run_sec_netlist"):
                 sem = res.get("equivalence_semantics") or res.get("method", "sec")
                 rows.append(

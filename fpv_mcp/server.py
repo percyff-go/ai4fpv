@@ -83,6 +83,7 @@ def fv_env_check(check_remote: bool = False, ssh_host: Optional[str] = None) -> 
         "yices",
         "z3",
         "pono",
+        "rIC3",
         "avy",
         "eqy",
         "mcy",
@@ -436,17 +437,36 @@ def fv_prove_per_property(
     max_workers: Optional[int] = None,
     property_indices: Optional[list[int]] = None,
     fallback_engines: Optional[list[str]] = None,
+    reuse_proved: bool = False,
+    target: str = "local",
 ) -> dict[str, Any]:
     """
     Elaborate ONCE into a folded AIGER (+ optional BTOR) model, then prove every assertion independently
     in parallel using ABC (`cone -O k -R 1; scleanup; pdr`).
     For any assertion that returns UNDECIDED or TIMEOUT, automatically retries that single assertion via
     `fallback_engines` (default when omitted: `["abc dprove", "pono ic3bits"]`; pass `[]` to disable).
+    rIC3 is one more engine where it is installed: Linux builds of the OSS CAD Suite have it, the
+    Windows build does not. Installed locally, it is in the default list; it runs right after PDR,
+    before the other fallback engines, on each open assertion's own cone. `target="testhost"` runs rIC3 (only rIC3) on
+    the SSH host instead; use it only when the user asked for the remote host. If rIC3 cannot run,
+    `warnings` says so and the other engines proceed as usual.
+    With `reuse_proved=True`, assertions still open after that are retried with the assertions
+    already proved in this call added as constraints (up to 3 rounds). Use it when the harness has
+    helper invariants (`h_*`): a property can then rest on helpers that were proved on their own.
+    It does not help a group of invariants that only hold together (use fv_run_sby mode="prove"
+    for those), and on a harness without helpers it has not proved anything new so far, while
+    each round can cost one more per-property timeout for every open assertion; hence off by
+    default. A result obtained this way has `reuse_round`, and `reuse_of_proved.rounds` lists
+    what was assumed in each round.
     Each result has `property` (the label, or a generated name such as `$18` for an unlabelled
     assertion) and `src` (`file:line`). `src` is null only when the frontend recorded no location:
     slang does this for assertions produced by a macro; use frontend="yosys_sv" to locate those.
     """
-    fb = ("abc dprove", "pono ic3bits") if fallback_engines is None else fallback_engines
+    if fallback_engines is None:
+        # Where rIC3 is installed next to the other tools it is part of the default list.
+        fb: Any = ("rIC3", "abc dprove", "pono ic3bits") if DEFAULT_CONFIG.has_tool("rIC3") else ("abc dprove", "pono ic3bits")
+    else:
+        fb = fallback_engines
     res = prove_per_property(
         files=files,
         top=top,
@@ -463,6 +483,8 @@ def fv_prove_per_property(
         max_workers=max_workers,
         property_indices=property_indices,
         fallback_engines=fb,
+        reuse_proved=reuse_proved,
+        target=target,
         config=DEFAULT_CONFIG,
     )
     res.update(
@@ -470,6 +492,85 @@ def fv_prove_per_property(
             "fv_prove_per_property",
             result=res,
             input_files=[*files, *(aux_files or [])],
+            config=DEFAULT_CONFIG,
+        )
+    )
+    return res
+
+
+@mcp.tool()
+def fv_verify_certificate(
+    files: list[str],
+    top: str,
+    property: str,
+    certificate_file: str,
+    invariant: str,
+    step_lemmas: Optional[list[str]] = None,
+    warmup: int = 2,
+    solver: str = "z3",
+    signals: Optional[list[str]] = None,
+    frontend: str = "auto",
+    defines: Optional[list[str]] = None,
+    include_dirs: Optional[list[str]] = None,
+    params: Optional[dict[str, Any]] = None,
+    aux_files: Optional[list[str]] = None,
+    probes: Optional[dict[str, str]] = None,
+    cutpoints: Optional[list[str]] = None,
+    timeout_sec: int = 600,
+    model_out: Optional[str] = None,
+) -> dict[str, Any]:
+    """
+    Check an inductive invariant you propose for ONE assertion that the automatic engines could not
+    prove. Nothing in the certificate is trusted: the property is `PROVED` only if an SMT solver
+    refutes the negation of every obligation (reset window, invariant initiation, property in the
+    next frame, each step lemma, invariant consecution).
+
+    `property`: the assertion as fv_prove_per_property names it, its label, or `file:line`.
+    `certificate_file`: SMT-LIB text containing only `define-fun` commands (anything else is refused)
+    over the Yosys SMT model of the harness: state sort `|<top>_s|`, a signal is `(|<top>_n <path>| s)`
+    (1-bit signals are Bool, wider ones BitVec), a memory word is `(select (|<top>_m <path>| s) addr)`.
+    Pass `model_out` once to get the model file and read the exact names from it.
+    `invariant`: name of a `(define-fun inv ((s |<top>_s|)) Bool ...)`. `step_lemmas`: names of
+    `(define-fun lem ((x |<top>_s|) (y |<top>_s|) (z |<top>_s|)) Bool ...)` over three consecutive
+    states, proved in the given order (each may use the ones before it) and then used for consecution.
+    `warmup`: transitions after reset before the invariant must hold; earlier steps are checked directly.
+    `solver`: "z3" (integers, arrays, quantifiers) or "bitwuzla" (bit-vectors and arrays only).
+
+    status: `PROVED`; `DISPROVED` (the property fails within the reset window: a real violation, see
+    `cex_step`); `NOT_PROVED` (`failed_obligation` has a counter-model: `state_values` gives the
+    registers that differ between the states, your one-state functions and the `signals` you named);
+    `UNKNOWN` (solver timeout or `unknown`); `ERROR` (solver error: nothing was established).
+    A `PROVED` here rests on your invariant being checked, not on a search: follow it with the
+    mutation check in the skill's signoff reference.
+    """
+    from .certificate_engine import verify_certificate
+
+    res = verify_certificate(
+        files=files,
+        top=top,
+        property_name=property,
+        certificate_file=certificate_file,
+        invariant=invariant,
+        step_lemmas=step_lemmas,
+        warmup=warmup,
+        solver=solver,
+        signals=signals,
+        frontend=frontend,
+        defines=defines,
+        include_dirs=include_dirs,
+        params=params,
+        aux_files=aux_files,
+        probes=probes,
+        cutpoints=cutpoints,
+        timeout_sec=timeout_sec,
+        model_out=model_out,
+        config=DEFAULT_CONFIG,
+    )
+    res.update(
+        DEFAULT_REGISTRY.record(
+            "fv_verify_certificate",
+            result=res,
+            input_files=[*files, *(aux_files or []), certificate_file],
             config=DEFAULT_CONFIG,
         )
     )

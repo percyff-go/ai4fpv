@@ -688,6 +688,58 @@ def _load_assert_sources(props_json: Path) -> dict[str, str]:
     return out
 
 
+_PROVED_VERDICTS = ("PROVED", "TRIVIAL_PROVED")
+_OPEN_VERDICTS = ("TIMEOUT", "UNDECIDED")
+# Rounds of "assume what is proved, retry what is open". Each round costs up to one more
+# per-property timeout for every open property, so the number is kept small.
+_MAX_CHAIN_ROUNDS = 3
+
+
+def _write_chained_aiger(src: Path, dst: Path, proved: Sequence[int]) -> Optional[str]:
+    """
+    Copy the binary AIGER model `src` to `dst`, adding each bad-state property listed in `proved`
+    as an invariant constraint (the negated bad literal is appended to the constraint section).
+    The bad-state section is left as it is, so property index k means the same in both files.
+
+    This is sound only for properties that hold in every reachable state: such a constraint removes
+    no reachable behaviour. The caller must pass unbounded proofs only.
+    Returns None on success, otherwise the reason the file could not be rewritten.
+    """
+    data = src.read_bytes()
+    end = data.find(b"\n")
+    fields = data[:end].decode("ascii", errors="replace").split() if end > 0 else []
+    if not fields or fields[0] != "aig" or len(fields) < 6:
+        return "not a binary AIGER file"
+    try:
+        nums = [int(x) for x in fields[1:]]
+    except ValueError:
+        return "unreadable AIGER header"
+    nums += [0] * (9 - len(nums))
+    m, i, l, o, a, b, c, j, f = nums[:9]
+    if j or f:
+        return "the model has justice or fairness sections"
+    pos = end + 1
+    lines: list[bytes] = []
+    for _ in range(l + o + b + c):
+        nxt = data.find(b"\n", pos)
+        if nxt < 0:
+            return "truncated AIGER file"
+        lines.append(data[pos:nxt])
+        pos = nxt + 1
+    bad = lines[l + o : l + o + b]
+    extra: list[bytes] = []
+    for k in proved:
+        if not 0 <= k < b:
+            return f"property index {k} is outside the {b} bad-state properties of the model"
+        try:
+            extra.append(str(int(bad[k]) ^ 1).encode("ascii"))
+        except ValueError:
+            return "unreadable bad-state literal"
+    head = f"aig {m} {i} {l} {o} {a} {b} {c + len(extra)}".encode("ascii")
+    dst.write_bytes(b"\n".join([head, *lines, *extra]) + b"\n" + data[pos:])
+    return None
+
+
 def _run_abc_property(
     target_aig: Path,
     idx: int,
@@ -749,6 +801,114 @@ def _run_abc_property(
     return verdict, elapsed, last_frame, cex_frame
 
 
+_RIC3_NAMES = ("ric3", "aiger ric3")
+
+# Runs on the SSH host next to the uploaded single-property models p_<index>.aig.
+# `-e ic3` is rIC3's single-process engine. Its default, `portfolio`, starts one process per
+# strategy, and a plain `timeout` then leaves them running; the pkill line is a safety net for the
+# same reason and only matches processes started on this job's own files.
+_RIC3_REMOTE_SCRIPT = """#!/bin/bash
+# usage: run_ric3.sh <timeout sec> <parallel jobs>
+T=$1
+run_one() {
+  f=$1
+  s=$(date +%s%N)
+  timeout -k 3 "$T" rIC3 -e ic3 "$PWD/$f" > "$f.out" 2>&1
+  rc=$?
+  e=$(date +%s%N)
+  echo "RESULT $f $rc $(( (e - s) / 1000000 ))"
+}
+export -f run_one
+export T
+ls p_*.aig | xargs -P "$2" -I{} bash -c 'run_one {}'
+pkill -9 -f "$PWD/p_" 2>/dev/null
+exit 0
+"""
+
+
+def _ric3_verdict(returncode: int, timed_out: bool = False) -> str:
+    """rIC3 follows the model-checking competition convention: exit 20 = safe, 10 = unsafe (never 0)."""
+    if timed_out or returncode in (124, 137):
+        return "TIMEOUT"
+    return {20: "PROVED", 10: "DISPROVED"}.get(returncode, "ERROR")
+
+
+def _parse_ric3_results(stdout: str) -> dict[int, tuple[str, float]]:
+    """`RESULT p_<index>.aig <exit code> <milliseconds>` lines of the remote script -> {index: (verdict, sec)}."""
+    out: dict[int, tuple[str, float]] = {}
+    for m in re.finditer(r"^RESULT p_(\d+)\.aig (-?\d+) (\d+)\s*$", stdout, re.MULTILINE):
+        out[int(m.group(1))] = (_ric3_verdict(int(m.group(2))), round(int(m.group(3)) / 1000.0, 3))
+    return out
+
+
+def _run_ric3_batch(
+    folded_aig: Path,
+    indices: Sequence[int],
+    out_dir: Path,
+    timeout_sec: int,
+    workers: int,
+    target: str,
+    config: FPVConfig,
+) -> dict[str, Any]:
+    """
+    Run rIC3 on the given properties, each on its own cone (cut and cleaned by ABC from the folded
+    model, so the constraints are in it). `target` "local" needs rIC3 in the local tool chain;
+    any other value uploads the cones to the SSH host. Returns {"label", "results": {index: (verdict, sec)},
+    "warning"}; a property missing from `results` was not decided by rIC3.
+    """
+    label = "rIC3" if target == "local" else "rIC3 (remote)"
+    if target == "local" and not config.has_tool("rIC3"):
+        return {"label": label, "results": {}, "warning": (
+            "rIC3 was requested but is not in the local tool chain (the Windows build of the OSS CAD Suite "
+            "has none). It was skipped. On a Linux host, or with target='testhost', it runs."
+        )}
+    ric3_dir = out_dir / "ric3"
+    ric3_dir.mkdir(exist_ok=True)
+
+    def cut(idx: int) -> Optional[Path]:
+        dst = ric3_dir / f"p_{idx}.aig"
+        cmd = f"read_aiger {to_posix_path(folded_aig)}; cone -O {idx} -R 1; scleanup; write_aiger {to_posix_path(dst)}"
+        r = run_command([config.tool_path("yosys-abc"), "-c", cmd], cwd=out_dir, timeout_sec=120, config=config)
+        return dst if r.returncode == 0 and dst.exists() else None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        cones = dict(zip(indices, pool.map(cut, indices)))
+    ready = {idx: path for idx, path in cones.items() if path is not None}
+    if not ready:
+        return {"label": label, "results": {}, "warning": "rIC3: ABC could not write the single-property models."}
+
+    if target == "local":
+        def solve(idx: int) -> tuple[int, tuple[str, float]]:
+            r = run_command([config.tool_path("rIC3"), "-e", "ic3", str(ready[idx])], cwd=ric3_dir,
+                            timeout_sec=timeout_sec, config=config)
+            return idx, (_ric3_verdict(r.returncode, r.timed_out), r.elapsed_sec)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            return {"label": label, "results": dict(pool.map(solve, sorted(ready))), "warning": None}
+
+    script = ric3_dir / "run_ric3.sh"
+    script.write_text(_RIC3_REMOTE_SCRIPT, encoding="utf-8", newline="\n")
+    jobs = max(1, min(len(ready), 16))
+    budget = (-(-len(ready) // jobs)) * (timeout_sec + 5) + 60
+    try:
+        rr = run_remote_bundle(
+            {script.name: script, **{p.name: p for p in ready.values()}},
+            f"bash run_ric3.sh {int(timeout_sec)} {jobs}",
+            timeout_sec=budget,
+            fetch_vcds=False,
+            config=config,
+        )
+    except Exception as exc:  # no SSH client, host unreachable, ...
+        return {"label": label, "results": {}, "warning": f"rIC3 on the SSH host failed: {exc}"}
+    results = _parse_ric3_results(rr.run.stdout)
+    warning = None
+    if not results:
+        warning = "rIC3 on the SSH host returned no result: " + rr.run.combined_output.strip()[-400:]
+    elif not rr.remote_cleaned:
+        warning = "rIC3 ran, but the temporary directory on the SSH host could not be removed."
+    return {"label": label, "results": results, "warning": warning}
+
+
 def _run_pono_property(
     btor_path: Path,
     btor_idx: int,
@@ -794,6 +954,8 @@ def prove_per_property(
     max_workers: Optional[int] = None,
     property_indices: Optional[Sequence[int]] = None,
     fallback_engines: Optional[Sequence[str]] = ("abc dprove", "pono ic3bits"),
+    reuse_proved: bool = False,
+    target: str = "local",
     config: FPVConfig = DEFAULT_CONFIG,
 ) -> dict[str, Any]:
     """
@@ -802,12 +964,27 @@ def prove_per_property(
       `cone -O k -R 1; scleanup; pdr`.
     For any assertion that returns UNDECIDED or TIMEOUT under `abc pdr`, automatically escalates
     that single assertion through `fallback_engines` (default: `("abc dprove", "pono ic3bits")`).
+
+    With `reuse_proved`, the assertions that are still open after that are retried with the ones
+    already proved added as invariant constraints, for up to `_MAX_CHAIN_ROUNDS` rounds while a round
+    proves something new. Only unbounded proofs are reused, and only in later rounds, so nothing is
+    ever assumed before it is proved.
+
+    "rIC3" in `fallback_engines` changes the order: PDR on everything (it settles the easy ones at
+    once), rIC3 on what is open, then the other fallback engines on what rIC3 left. `target` says
+    where rIC3 runs ("local", or "testhost" for the SSH host as in run_sby; "remote" is accepted
+    as the same thing); everything else always runs locally.
     """
+    if target not in ("local", "testhost", "remote"):
+        raise ValueError("target must be 'local' or 'testhost'")
     workdir = create_isolated_workdir("ai4fpv_pp_")
     try:
         hdl_local, _aux_local, _fmap = _stage_files_unique(files, aux_files, workdir)
 
         fb_list = [e.strip().lower() for e in (fallback_engines or []) if e and e.strip()]
+        use_ric3 = any(e in _RIC3_NAMES for e in fb_list)
+        fb_list = [e for e in fb_list if e not in _RIC3_NAMES]
+        warnings: list[str] = []
         need_btor = any(e.startswith("pono") for e in fb_list)
 
         # Step 1: Direct single Yosys elaboration -> AIGER + .ywa (and optional BTOR + btor .ywa)
@@ -952,21 +1129,35 @@ def prove_per_property(
 
         workers = max_workers or config.max_local_workers
 
-        def _solve_one(idx: int) -> dict[str, Any]:
+        def _solve_one(
+            idx: int,
+            model_aig: Path = target_aig,
+            chain_round: int = 0,
+            engines: Optional[Sequence[str]] = None,
+            skip_pdr: bool = False,
+        ) -> dict[str, Any]:
+            # chain_round > 0: `model_aig` carries the proved assertions as constraints. The BTOR
+            # model does not, and pono already had its turn on it, so only the ABC engines run.
+            # `engines`: fallback engines for this call (default: all of them). `skip_pdr`: PDR
+            # already ran on this property in an earlier pass.
+            fbs = fb_list if engines is None else list(engines)
             prop_name = _normalize_ywa_assert_name(assert_list[idx])
-            verdict, elapsed, last_frame, cex_frame = _run_abc_property(
-                target_aig, idx, "pdr", out_dir, per_property_timeout_sec, config
-            )
-            engine_used = "abc pdr"
-            attempts: list[dict[str, Any]] = [
-                {"engine": "abc pdr", "verdict": verdict, "elapsed_sec": elapsed}
-            ]
+            verdict, elapsed, engine_used = "UNDECIDED", 0.0, "none"
+            last_frame: Optional[int] = None
+            cex_frame: Optional[int] = None
+            attempts: list[dict[str, Any]] = []
+            if not skip_pdr:
+                verdict, elapsed, last_frame, cex_frame = _run_abc_property(
+                    model_aig, idx, "pdr", out_dir, per_property_timeout_sec, config
+                )
+                engine_used = "abc pdr"
+                attempts.append({"engine": "abc pdr", "verdict": verdict, "elapsed_sec": elapsed})
 
-            if verdict in ("UNDECIDED", "TIMEOUT") and fb_list:
-                for fb in fb_list:
+            if verdict in ("UNDECIDED", "TIMEOUT") and fbs:
+                for fb in fbs:
                     if fb in ("abc dprove", "dprove"):
                         v2, e2, lf2, cf2 = _run_abc_property(
-                            target_aig,
+                            model_aig,
                             idx,
                             f"dprove -v -T {int(per_property_timeout_sec)}",
                             out_dir,
@@ -980,7 +1171,7 @@ def prove_per_property(
                             last_frame = lf2 if lf2 is not None else last_frame
                             cex_frame = cf2 if cf2 is not None else cex_frame
                             break
-                    elif fb.startswith("pono"):
+                    elif fb.startswith("pono") and not chain_round:
                         parts = fb.split()
                         p_eng = parts[1] if len(parts) > 1 else "ic3bits"
                         b_idx = btor_idx_by_name.get(prop_name, idx)
@@ -1004,17 +1195,109 @@ def prove_per_property(
                 "last_frame": last_frame,
                 "cex_frame": cex_frame,
             }
-            if len(attempts) > 1:
+            if len(attempts) > 1 or chain_round or skip_pdr:
                 item["attempts"] = attempts
             return item
 
         results: list[dict[str, Any]] = []
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(_solve_one, idx) for idx in indices]
+            # With rIC3 in the list the first pass is PDR only; the other engines wait for it.
+            futures = [pool.submit(_solve_one, idx, target_aig, 0, [] if use_ric3 else None) for idx in indices]
             for fut in concurrent.futures.as_completed(futures):
                 results.append(fut.result())
 
         results.sort(key=lambda x: x["index"])
+
+        def _merge_later_attempts(item: dict[str, Any], later: list[dict[str, Any]], spent: float) -> None:
+            first = item.pop("attempts", None) or [
+                {"engine": item["engine_used"], "verdict": item["verdict"], "elapsed_sec": item["elapsed_sec"]}
+            ]
+            item["attempts"] = first + later
+            item["elapsed_sec"] = round(item["elapsed_sec"] + spent, 3)
+
+        if use_ric3:
+            pending = {it["index"]: it for it in results if it["verdict"] in _OPEN_VERDICTS}
+            if pending:
+                batch = _run_ric3_batch(
+                    target_aig, sorted(pending), out_dir, per_property_timeout_sec, workers, target, config
+                )
+                if batch["warning"]:
+                    warnings.append(batch["warning"])
+                for idx, (v, sec) in batch["results"].items():
+                    item = pending[idx]
+                    _merge_later_attempts(item, [{"engine": batch["label"], "verdict": v, "elapsed_sec": sec}], sec)
+                    if v in ("PROVED", "DISPROVED"):
+                        item["verdict"], item["engine_used"] = v, batch["label"]
+            left = sorted(k for k, it in pending.items() if it["verdict"] in _OPEN_VERDICTS)
+            if left and fb_list:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                    for new in pool.map(lambda k: _solve_one(k, target_aig, 0, None, True), left):
+                        item = pending[new["index"]]
+                        _merge_later_attempts(item, new.get("attempts", []), new["elapsed_sec"])
+                        if new["verdict"] not in _OPEN_VERDICTS and new["verdict"] != "ERROR":
+                            item["verdict"], item["engine_used"] = new["verdict"], new["engine_used"]
+                            item["last_frame"] = new["last_frame"] if new["last_frame"] is not None else item["last_frame"]
+                            item["cex_frame"] = new["cex_frame"] if new["cex_frame"] is not None else item["cex_frame"]
+
+        # Retry what is still open with what is already proved as constraints. A property enters the
+        # constraint set only after its own unbounded proof, in a later round than that proof.
+        reuse: dict[str, Any] = {"enabled": bool(reuse_proved), "rounds": []}
+        by_index = {item["index"]: item for item in results}
+        for rnd in range(1, _MAX_CHAIN_ROUNDS + 1):
+            if not reuse_proved:
+                break
+            proved = sorted(k for k, it in by_index.items() if it["verdict"] in _PROVED_VERDICTS)
+            still_open = sorted(k for k, it in by_index.items() if it["verdict"] in _OPEN_VERDICTS)
+            if not proved or not still_open:
+                break
+            raw = out_dir / f"design_pp_reuse{rnd}.aig"
+            folded = out_dir / f"design_pp_reuse{rnd}_fold.aig"
+            problem = _write_chained_aiger(aig_path, raw, proved)
+            if problem is None:
+                fold_r = run_command(
+                    [
+                        config.tool_path("yosys-abc"),
+                        "-c",
+                        f"read_aiger {to_posix_path(raw)}; fold; write_aiger {to_posix_path(folded)}",
+                    ],
+                    cwd=out_dir,
+                    timeout_sec=120,
+                    config=config,
+                )
+                if fold_r.returncode != 0 or not folded.exists():
+                    problem = "ABC `fold` failed on the model with the proved assertions as constraints"
+            if problem is not None:
+                # The results so far were obtained without any reuse and stand as they are.
+                reuse["skipped"] = problem
+                break
+            retried: list[dict[str, Any]] = []
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(_solve_one, k, folded, rnd) for k in still_open]
+                for fut in concurrent.futures.as_completed(futures):
+                    retried.append(fut.result())
+            newly_proved: list[int] = []
+            for new in sorted(retried, key=lambda x: x["index"]):
+                item = by_index[new["index"]]
+                first = item.pop("attempts", None) or [
+                    {"engine": item["engine_used"], "verdict": item["verdict"], "elapsed_sec": item["elapsed_sec"]}
+                ]
+                item["attempts"] = first + [dict(a, reuse_round=rnd) for a in new["attempts"]]
+                item["elapsed_sec"] = round(item["elapsed_sec"] + new["elapsed_sec"], 3)
+                if new["verdict"] in _OPEN_VERDICTS or new["verdict"] == "ERROR":
+                    continue
+                item["verdict"] = new["verdict"]
+                item["engine_used"] = new["engine_used"]
+                item["last_frame"] = new["last_frame"]
+                item["cex_frame"] = new["cex_frame"]
+                item["reuse_round"] = rnd
+                if new["verdict"] in _PROVED_VERDICTS:
+                    newly_proved.append(new["index"])
+            reuse["rounds"].append(
+                {"round": rnd, "assumed_indices": proved, "retried_indices": still_open, "newly_proved": newly_proved}
+            )
+            if not newly_proved:
+                break
+
         counts: dict[str, int] = {}
         for item in results:
             counts[item["verdict"]] = counts.get(item["verdict"], 0) + 1
@@ -1033,6 +1316,8 @@ def prove_per_property(
             "per_property_timeout_sec": per_property_timeout_sec,
             "summary": counts,
             "properties": results,
+            "reuse_of_proved": reuse,
+            "warnings": warnings,
             "generated_ys": "\n".join(ys_lines) + "\n",
         }
     finally:

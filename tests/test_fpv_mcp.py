@@ -51,10 +51,11 @@ class TestAI4FPVLocalE2E(unittest.TestCase):
         if models["count"] == 0:
             self.assertIn("extra_prim_files", models["note"])
 
-        # Verify MCP server registered all 13 tools
+        # Verify MCP server registered all 14 tools
         tools = list(mcp._tool_manager.list_tools())
         tool_names = {t.name for t in tools}
         expected = {
+            "fv_verify_certificate",
             "fv_env_check",
             "fv_list_models",
             "fv_analyze_design",
@@ -1372,6 +1373,335 @@ class TestAI4FPVLocalE2E(unittest.TestCase):
 
             final_only = fv_generate_report(run_ids=[prove_run], **report_args)
             self.assertEqual(final_only["warnings"], [])
+        finally:
+            cleanup_all_retained()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_18_per_property_reuse_of_proved_assertions(self) -> None:
+        """Open assertions are retried with the proved ones as constraints; nothing unproved is ever assumed."""
+        from unittest import mock
+
+        from fpv_mcp import sby_engine
+
+        tmp = Path(tempfile.mkdtemp(prefix="ai4fpv_test_reuse_"))
+        try:
+            # 1. The AIGER rewrite itself, on a hand-written model: 2 bad states, 1 constraint.
+            src, dst = tmp / "in.aig", tmp / "out.aig"
+            src.write_bytes(b"aig 1 1 0 0 0 2 1\n2\n3\n2\ni0 x\nc\ncomment\n")
+            self.assertIsNone(sby_engine._write_chained_aiger(src, dst, [1]))
+            # bad literal 3 -> constraint literal 2; bad section and everything after it untouched
+            self.assertEqual(dst.read_bytes(), b"aig 1 1 0 0 0 2 2\n2\n3\n2\n2\ni0 x\nc\ncomment\n")
+            self.assertIn("outside", sby_engine._write_chained_aiger(src, dst, [2]))
+            src.write_bytes(b"aig 1 1 0 0 0 1 0 1 0\n2\n")
+            self.assertIn("justice", sby_engine._write_chained_aiger(src, dst, [0]))
+            src.write_bytes(b"aag 1 1 0 0 0 1\n2\n")
+            self.assertIn("not a binary", sby_engine._write_chained_aiger(src, dst, [0]))
+
+            # 2. a == b and a <= 8 are provable; a != 5 and b != 5 are false (5 is reached).
+            sv = tmp / "reuse.sv"
+            sv.write_text(
+                "module reuse (input logic clk, input logic rst, input logic en);\n"
+                "  logic [3:0] a, b;\n"
+                "  always_ff @(posedge clk) begin\n"
+                "    if (rst) begin a <= 4'd0; b <= 4'd0; end\n"
+                "    else if (en) begin\n"
+                "      a <= (a == 4'd8) ? 4'd0 : a + 4'd1;\n"
+                "      b <= (b == 4'd8) ? 4'd0 : b + 4'd1;\n"
+                "    end\n"
+                "  end\n"
+                "  logic f_past_valid = 1'b0;\n"
+                "  always_ff @(posedge clk) f_past_valid <= 1'b1;\n"
+                "  always_comb if (!f_past_valid) assume (rst);\n"
+                "  h_eq:    assert property (@(posedge clk) disable iff (rst) a == b);\n"
+                "  h_rng:   assert property (@(posedge clk) disable iff (rst) a <= 4'd8);\n"
+                "  a_goal:  assert property (@(posedge clk) disable iff (rst) b != 4'd12);\n"
+                "  a_false: assert property (@(posedge clk) disable iff (rst) a != 4'd5);\n"
+                "  a_dep:   assert property (@(posedge clk) disable iff (rst) b != 4'd5);\n"
+                "endmodule\n",
+                encoding="utf-8",
+            )
+            args = dict(
+                files=[str(sv)], top="reuse", fallback_engines=[], per_property_timeout_sec=60, reuse_proved=True
+            )
+            plain = fv_prove_per_property(**args)
+            self.assertTrue(plain.get("ok"), plain)
+            idx = {p["property"].split(".")[-1]: p["index"] for p in plain["properties"]}
+            verdict = {p["property"].split(".")[-1]: p["verdict"] for p in plain["properties"]}
+            self.assertEqual(set(idx), {"h_eq", "h_rng", "a_goal", "a_false", "a_dep"})
+            self.assertEqual(
+                verdict,
+                {"h_eq": "PROVED", "h_rng": "PROVED", "a_goal": "PROVED", "a_false": "DISPROVED", "a_dep": "DISPROVED"},
+            )
+            # Nothing was open, so nothing was retried.
+            self.assertEqual(plain["reuse_of_proved"], {"enabled": True, "rounds": []})
+
+            real = sby_engine._run_abc_property
+
+            def forced(first_round: dict[str, str]):
+                """Replace the verdict of the named properties in the first round only."""
+
+                def run(target_aig, i, subcmd, cwd, timeout_sec, config):
+                    if Path(target_aig).name == "design_pp_fold.aig":
+                        for name, v in first_round.items():
+                            if i == idx[name]:
+                                return v, 0.0, None, None
+                    return real(target_aig, i, subcmd, cwd, timeout_sec, config)
+
+                return run
+
+            def by_name(res: dict) -> dict[str, dict]:
+                return {p["property"].split(".")[-1]: p for p in res["properties"]}
+
+            # 3. A property that timed out alone is retried with the proved ones as constraints.
+            with mock.patch.object(sby_engine, "_run_abc_property", side_effect=forced({"a_goal": "TIMEOUT"})):
+                res = fv_prove_per_property(**args)
+            got = by_name(res)
+            self.assertEqual(got["a_goal"]["verdict"], "PROVED")
+            self.assertEqual(got["a_goal"]["reuse_round"], 1)
+            self.assertEqual([a["verdict"] for a in got["a_goal"]["attempts"]], ["TIMEOUT", "PROVED"])
+            self.assertNotIn("reuse_round", got["h_eq"])
+            rounds = res["reuse_of_proved"]["rounds"]
+            self.assertEqual(len(rounds), 1)
+            self.assertEqual(rounds[0]["assumed_indices"], sorted([idx["h_eq"], idx["h_rng"]]))  # no DISPROVED one
+            self.assertEqual(rounds[0]["retried_indices"], [idx["a_goal"]])
+            self.assertEqual(rounds[0]["newly_proved"], [idx["a_goal"]])
+            self.assertTrue(res["summary"].get("PROVED") == 3 and not res["all_proved"])
+            report = fv_generate_report(
+                module_name="reuse", run_ids=[res["run_id"]], frontend="slang", proof_type="PDR",
+                bridging_status="None", parameters_used={}, production_extrapolation="n/a", assumptions=[],
+            )
+            self.assertIn("proved assertions as constraints", report["report_markdown"])
+
+            # 4. An open property is never assumed. a_false times out alone; if it were assumed,
+            #    a_dep (false in the design) would come out proved in the retry. It must not.
+            with mock.patch.object(
+                sby_engine, "_run_abc_property", side_effect=forced({"a_false": "TIMEOUT", "a_dep": "TIMEOUT"})
+            ):
+                res = fv_prove_per_property(**args)
+            got = by_name(res)
+            rounds = res["reuse_of_proved"]["rounds"]
+            self.assertNotIn(idx["a_false"], rounds[0]["assumed_indices"])
+            self.assertNotIn(idx["a_dep"], rounds[0]["assumed_indices"])
+            self.assertEqual(got["a_dep"]["verdict"], "DISPROVED")
+            self.assertEqual(got["a_false"]["verdict"], "DISPROVED")
+            self.assertEqual(rounds[0]["newly_proved"], [])
+
+            # 5. The constraints really are in the retried model: with a_false wrongly reported as
+            #    proved (forced here, never by the tool), a_dep follows from a != 5 and a == b.
+            with mock.patch.object(
+                sby_engine, "_run_abc_property", side_effect=forced({"a_false": "PROVED", "a_dep": "TIMEOUT"})
+            ):
+                res = fv_prove_per_property(**args)
+            self.assertEqual(by_name(res)["a_dep"]["verdict"], "PROVED")
+
+            # 6. Switched off (the default): the open property stays open and nothing is assumed.
+            with mock.patch.object(sby_engine, "_run_abc_property", side_effect=forced({"a_goal": "TIMEOUT"})):
+                res = fv_prove_per_property(**{**args, "reuse_proved": False})
+            self.assertEqual(by_name(res)["a_goal"]["verdict"], "TIMEOUT")
+            self.assertEqual(res["reuse_of_proved"], {"enabled": False, "rounds": []})
+        finally:
+            cleanup_all_retained()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_20_ric3_engine_plumbing(self) -> None:
+        """rIC3 as a per-property engine: result decoding, and a clean fall-through where it is not installed."""
+        from unittest import mock
+
+        from fpv_mcp import sby_engine
+        from fpv_mcp.config import DEFAULT_CONFIG
+
+        # Exit codes follow the model-checking competition convention; 0 is not a proof.
+        self.assertEqual(sby_engine._ric3_verdict(20), "PROVED")
+        self.assertEqual(sby_engine._ric3_verdict(10), "DISPROVED")
+        self.assertEqual(sby_engine._ric3_verdict(0), "ERROR")
+        self.assertEqual(sby_engine._ric3_verdict(1), "ERROR")
+        self.assertEqual(sby_engine._ric3_verdict(124), "TIMEOUT")
+        self.assertEqual(sby_engine._ric3_verdict(20, timed_out=True), "TIMEOUT")
+        parsed = sby_engine._parse_ric3_results(
+            "noise\nRESULT p_3.aig 20 412\nRESULT p_7.aig 10 90\nRESULT p_9.aig 124 30003\nRESULT p_11.aig 1 5\n"
+            "RESULT q_1.aig 20 1\nRESULT p_x.aig 20 1\n"
+        )
+        self.assertEqual(
+            parsed, {3: ("PROVED", 0.412), 7: ("DISPROVED", 0.09), 9: ("TIMEOUT", 30.003), 11: ("ERROR", 0.005)}
+        )
+        self.assertIn("-e ic3", sby_engine._RIC3_REMOTE_SCRIPT)  # never the multi-process default
+        self.assertNotIn("\r", sby_engine._RIC3_REMOTE_SCRIPT)
+
+        with self.assertRaises(ValueError):
+            fv_prove_per_property(files=[FV_SYNC_FIFO, SYNC_FIFO], top="fv_sync_fifo", target="somewhere")
+
+        if DEFAULT_CONFIG.has_tool("rIC3"):
+            self.skipTest("rIC3 is installed here; the fall-through below is for hosts without it")
+        tmp = Path(tempfile.mkdtemp(prefix="ai4fpv_test_ric3_"))
+        try:
+            sv = tmp / "two.sv"
+            sv.write_text(
+                "module two (input logic clk, input logic rst);\n"
+                "  logic [3:0] a;\n"
+                "  always_ff @(posedge clk) if (rst) a <= 4'd0; else a <= (a == 4'd8) ? 4'd0 : a + 4'd1;\n"
+                "  logic f_past_valid = 1'b0;\n"
+                "  always_ff @(posedge clk) f_past_valid <= 1'b1;\n"
+                "  always_comb if (!f_past_valid) assume (rst);\n"
+                "  a_rng:  assert property (@(posedge clk) disable iff (rst) a <= 4'd8);\n"
+                "  a_miss: assert property (@(posedge clk) disable iff (rst) a != 4'd5);\n"
+                "endmodule\n",
+                encoding="utf-8",
+            )
+            real = sby_engine._run_abc_property
+
+            def pdr_gives_up(target_aig, i, subcmd, cwd, timeout_sec, config):
+                return ("TIMEOUT", 0.0, None, None) if subcmd == "pdr" else real(target_aig, i, subcmd, cwd, timeout_sec, config)
+
+            with mock.patch.object(sby_engine, "_run_abc_property", side_effect=pdr_gives_up):
+                res = fv_prove_per_property(files=[str(sv)], top="two", fallback_engines=["rIC3", "abc dprove"])
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(len(res["warnings"]), 1)
+            self.assertIn("rIC3 was requested but is not in the local tool chain", res["warnings"][0])
+            got = {p["property"].split(".")[-1]: p for p in res["properties"]}
+            # The engines after rIC3 still ran, on what PDR had left open.
+            self.assertEqual((got["a_rng"]["verdict"], got["a_rng"]["engine_used"]), ("PROVED", "abc dprove"))
+            self.assertEqual((got["a_miss"]["verdict"], got["a_miss"]["engine_used"]), ("DISPROVED", "abc dprove"))
+            self.assertEqual([a["engine"] for a in got["a_rng"]["attempts"]], ["abc pdr", "abc dprove"])
+
+            plain = fv_prove_per_property(files=[str(sv)], top="two")
+            self.assertEqual(plain["warnings"], [])
+            self.assertEqual(plain["summary"], {"PROVED": 1, "DISPROVED": 1})
+        finally:
+            cleanup_all_retained()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_19_certificate_checker(self) -> None:
+        """A proposed invariant is proved only if every obligation is refuted; a certificate cannot cheat."""
+        from fpv_mcp import certificate_engine
+        from fpv_mcp.server import fv_verify_certificate
+
+        tmp = Path(tempfile.mkdtemp(prefix="ai4fpv_test_cert_"))
+        try:
+            sv = tmp / "cnt9.sv"
+            sv.write_text(
+                "module cnt9 (input logic clk, input logic rst, input logic en);\n"
+                "  logic [3:0] a, b;\n"
+                "  always_ff @(posedge clk) begin\n"
+                "    if (rst) begin a <= 4'd0; b <= 4'd0; end\n"
+                "    else if (en) begin\n"
+                "      a <= (a == 4'd8) ? 4'd0 : a + 4'd1;\n"
+                "      b <= (b == 4'd8) ? 4'd0 : b + 4'd1;\n"
+                "    end\n"
+                "  end\n"
+                "  logic f_past_valid = 1'b0;\n"
+                "  always_ff @(posedge clk) f_past_valid <= 1'b1;\n"
+                "  always_comb if (!f_past_valid) assume (rst);\n"
+                "  a_goal:  assert property (@(posedge clk) disable iff (rst) !(a == 4'd3 && b == 4'd12));\n"
+                "  a_false: assert property (@(posedge clk) disable iff (rst) a != 4'd5);\n"
+                "endmodule\n",
+                encoding="utf-8",
+            )
+            defs = (
+                "; a and b move together and stay in range\n"
+                "(define-fun inv ((s |cnt9_s|)) Bool\n"
+                "  (and (= (|cnt9_n a| s) (|cnt9_n b| s)) (bvule (|cnt9_n a| s) #x8)))\n"
+                "(define-fun weak ((s |cnt9_s|)) Bool (bvule (|cnt9_n a| s) #x8))\n"
+                "(define-fun wrong ((s |cnt9_s|)) Bool (= (|cnt9_n a| s) #x1))\n"
+                "(define-fun drifts ((s |cnt9_s|)) Bool (bvule (|cnt9_n b| s) #xb))\n"
+                "(define-fun lem_rng ((x |cnt9_s|) (y |cnt9_s|) (z |cnt9_s|)) Bool (bvule (|cnt9_n a| y) #x8))\n"
+                "(define-fun lem_bad ((x |cnt9_s|) (y |cnt9_s|) (z |cnt9_s|)) Bool (= (|cnt9_n a| y) (|cnt9_n a| x)))\n"
+            )
+
+            def check(cert_text: str, invariant: str, prop: str = "a_goal", **kw) -> dict:
+                cert = tmp / "cert.smt2"
+                cert.write_text(cert_text, encoding="utf-8")
+                return fv_verify_certificate(
+                    files=[str(sv)], top="cnt9", property=prop, certificate_file=str(cert), invariant=invariant, **kw
+                )
+
+            # 1. A correct certificate, with either solver, with and without a step lemma.
+            for solver in ("z3", "bitwuzla"):
+                ok = check(defs, "inv", solver=solver)
+                self.assertEqual((ok["ok"], ok["status"]), (True, "PROVED"), ok)
+                self.assertEqual(ok["obligations_passed"][-2:], ["target in next frame", "invariant consecution"])
+                self.assertEqual(ok["src"], "cnt9.sv:13")
+                ok = check(defs, "inv", solver=solver, step_lemmas=["lem_rng"])
+                self.assertEqual(ok["status"], "PROVED", ok)
+                self.assertIn("lem_rng", ok["obligations_passed"])
+            self.assertEqual(check(defs, "inv", prop="cnt9.sv:13")["status"], "PROVED")  # by file:line
+
+            # 2. Each obligation, when it fails, is named and comes with the state values of one failing case.
+            weak = check(defs, "weak", signals=["en"])
+            self.assertEqual((weak["status"], weak["failed_obligation"]), ("NOT_PROVED", "target in next frame"))
+            self.assertEqual(weak["registers_equal_in_all_states"]["a"], "#x3")
+            self.assertEqual(weak["registers_equal_in_all_states"]["b"], "#xc")
+            self.assertEqual(weak["state_values"]["x"]["weak"], "true")  # one-state functions are evaluated
+            self.assertIn("en", weak["state_values"]["x"])  # and so are the signals asked for
+            wrong = check(defs, "wrong")
+            self.assertEqual((wrong["status"], wrong["failed_obligation"]), ("NOT_PROVED", "invariant initiation"))
+            self.assertEqual(wrong["state_values"]["s2"]["a"], "#x0")
+            drifts = check(defs, "drifts")
+            self.assertEqual((drifts["status"], drifts["failed_obligation"]), ("NOT_PROVED", "invariant consecution"))
+            self.assertEqual((drifts["state_values"]["x"]["b"], drifts["state_values"]["y"]["b"]), ("#xb", "#xc"))
+            bad = check(defs, "inv", step_lemmas=["lem_rng", "lem_bad"])
+            self.assertEqual((bad["status"], bad["failed_obligation"]), ("NOT_PROVED", "lem_bad"))
+            self.assertIn("lem_rng", bad["obligations_passed"])
+
+            # 3. A false property is never proved. Inside the reset window it is a reachable violation;
+            #    beyond it the certificate fails at "target in next frame".
+            real = check(defs, "inv", prop="a_false", warmup=8)
+            self.assertEqual((real["status"], real["cex_step"]), ("DISPROVED", 7))
+            bmc = fv_run_sby(files=[str(sv)], top="cnt9", mode="bmc", depth=9)
+            self.assertEqual(bmc["status"], "FAIL")  # the unmodified tool agrees that it is reachable
+            beyond = check(defs, "inv", prop="a_false")
+            self.assertEqual((beyond["status"], beyond["failed_obligation"]), ("NOT_PROVED", "target in next frame"))
+
+            # 4. A certificate may only define new functions. z3 would accept every one of these silently
+            #    (it lets a define-fun shadow `not`), and the first three would then "prove" a_false.
+            for cheat, expect in (
+                (defs + "(assert false)\n", "only `define-fun`"),
+                ("(define-fun inv ((s |cnt9_s|)) Bool true) (assert false)", "only `define-fun`"),
+                (defs + "(define-fun not ((b Bool)) Bool b)\n", "`not` is already used"),
+                (defs + "(define-fun cnt9_t ((s |cnt9_s|) (t |cnt9_s|)) Bool false)\n", "`cnt9_t` is already used"),
+                (defs + "(define-fun |cnt9_a 0| ((s |cnt9_s|)) Bool true)\n", "plain identifier"),
+                (defs + "(declare-fun k () Bool)\n", "only `define-fun`"),
+                (defs + "(define-fun inv ((s |cnt9_s|)) Bool true)\n", "`inv` is already used"),
+                (defs + "(define-fun open ((s |cnt9_s|)) Bool (and true\n", "unbalanced"),
+                (defs + '(define-fun str () Bool (= "a"" (assert false) " "b"))\n', "string literals"),
+            ):
+                res = check(cheat, "inv", prop="a_false")
+                self.assertFalse(res["ok"], cheat[-60:])
+                self.assertNotIn("status", res)
+                self.assertIn(expect, res["error"])
+            # The driver's own negation is defined before the certificate is read and does not
+            # depend on the name check above.
+            script, checks = certificate_engine.render_checks(
+                certificate_engine.build_obligations("cnt9", 0, "inv", ["lem"], 2)
+            )
+            self.assertNotIn("(not ", script)
+            self.assertEqual(script.count("(check-sat)"), len(checks))
+            self.assertEqual([c["check"] for c in checks][-3:], ["target in next frame", "lem", "invariant consecution"])
+            self.assertLess(script.index("(|cnt9_a 0| |ai4fpv y|)"), script.index("|ai4fpv z|"))  # no lookahead
+
+            # 5. Wrong requests are refused with the reason; a solver error is never a proof.
+            self.assertIn("no assertion `a_nope`", check(defs, "inv", prop="a_nope")["error"])
+            self.assertIn("takes one state", check(defs, "lem_rng")["error"])
+            self.assertIn("not defined", check(defs, "missing")["error"])
+            ints = defs + "(define-fun inv_i ((s |cnt9_s|)) Bool (<= (bv2int (|cnt9_n a| s)) 8))\n"
+            self.assertEqual(check(ints, "inv", solver="bitwuzla")["status"], "ERROR")  # no Int in bitwuzla
+
+            # 6. The report row says how the property was proved.
+            done = check(defs, "inv", step_lemmas=["lem_rng"])
+            report = fv_generate_report(
+                module_name="cnt9", run_ids=[done["run_id"], weak["run_id"]], frontend="slang", proof_type="certificate",
+                bridging_status="None", parameters_used={}, production_extrapolation="n/a", assumptions=[],
+            )
+            self.assertIn("certificate `inv` + 1 step lemma(s), z3", report["report_markdown"])
+            self.assertIn("NOT_PROVED (at: target in next frame)", report["report_markdown"])
+            self.assertIn("cert.smt2", report["report_markdown"])  # the certificate is one of the hashed inputs
+            self.assertEqual(report["input_drift"], [])  # both runs read the same certificate text
+            other = check(defs + "; edited\n", "inv")
+            report = fv_generate_report(
+                module_name="cnt9", run_ids=[done["run_id"], other["run_id"]], frontend="slang",
+                proof_type="certificate", bridging_status="None", parameters_used={},
+                production_extrapolation="n/a", assumptions=[],
+            )
+            self.assertEqual([d["file"] for d in report["input_drift"]], ["cert.smt2"])
         finally:
             cleanup_all_retained()
             shutil.rmtree(tmp, ignore_errors=True)

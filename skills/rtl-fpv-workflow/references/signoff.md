@@ -11,6 +11,15 @@ Run these three gates, in this order, before calling a block formally verified.
   - Escapes clustered in a datapath that no assertion reads are a statement about property scope, not about the mutation run. Either add properties or record the datapath as out of scope.
 - A harness with no active assertions returns `NO_ACTIVE_ASSERTIONS`; a tautological assertion shows up as a 0% detection rate.
 
+### Properties proved with a certificate
+
+A `PROVED` from `fv_verify_certificate` was made to pass by whoever wrote the invariant, so check both directions on a temporary copy of the design with one bug that the property is about (a pointer step, a counter increment):
+
+1. The unmodified tools find the bug: `fv_run_sby(mode="bmc")` on the copy fails on that property.
+2. The same certificate is rejected on the copy: `fv_verify_certificate` returns `NOT_PROVED` or `DISPROVED`, never `PROVED`.
+
+If the certificate still passes on the copy, it does not depend on the logic you changed: the proof is not about what you think it is about. Record the mutation and both results in the report.
+
 ## 2. Semantic Bridging (does the proof say anything about the hardware?)
 
 A proof holds for Yosys's reading of the RTL. Record which of these closed the gap (details in `sec_and_bridging.md` §2):
@@ -38,6 +47,7 @@ fv_generate_report(module_name=..., run_ids=[...], property_sources={...}, front
 ## Reading results correctly in a report
 
 - `expect fail` tasks (reachability checks) end with `status="FAIL"` when they succeed; the report shows them as `FAIL (expected: fail)`. `PASS (UNEXPECTED: ...)` means the scenario was **not** reached.
-- `TIMEOUT`, `UNKNOWN`, `UNDECIDED` and `CANCELLED` are not passes. A per-property run with `all_proved=False` is a partial result: list which properties remain open.
+- `TIMEOUT`, `UNKNOWN`, `UNDECIDED`, `CANCELLED`, and `NOT_PROVED` / `ERROR` from a certificate check are not passes. A per-property run with `all_proved=False` is a partial result: list which properties remain open.
+- A per-property result marked "proved assertions as constraints" was proved using the assertions that the same run had already proved on their own. It is a full proof; the report shows it so the dependency is visible.
 - A bounded `PASS` (BMC, or the deadlock stall counter) covers only the stated depth. Give the depth.
 - An unlabelled assertion appears under a generated name with its `file:line`. Label assertions in new harnesses so reports read well: `a_no_overflow: assert (...)`.

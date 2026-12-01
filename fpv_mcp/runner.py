@@ -12,7 +12,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import Callable, Optional, Sequence
 
 from .config import DEFAULT_CONFIG, OSS_CAD_SETUP_HINT, FPVConfig
 
@@ -31,6 +31,7 @@ class RunResult:
     elapsed_sec: float
     timed_out: bool
     command: list[str]
+    stopped_early: bool = False
 
     @property
     def combined_output(self) -> str:
@@ -174,8 +175,13 @@ def run_command(
     env_extra: Optional[dict[str, str]] = None,
     stdin_bytes: Optional[bytes] = None,
     control: Optional[RunControl] = None,
+    stop_on_stdout: Optional[Callable[[str], bool]] = None,
 ) -> RunResult:
-    """Run a command with reliable process-tree timeout enforcement."""
+    """
+    Run a command with reliable process-tree timeout enforcement.
+    `stop_on_stdout` is called with each stdout line as it arrives; when it returns True the
+    process tree is killed and the result has `stopped_early` set (output so far is kept).
+    """
     timeout = timeout_sec if timeout_sec is not None else config.default_timeout_sec
     env = config.build_env()
     if env_extra:
@@ -216,15 +222,19 @@ def run_command(
         control.attach(proc)
 
     timed_out = False
-    try:
-        out_b, err_b = proc.communicate(input=stdin_bytes, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        kill_process_tree(proc.pid)
+    stopped_early = False
+    if stop_on_stdout is not None:
+        out_b, err_b, timed_out, stopped_early = _communicate_watching(proc, stdin_bytes, timeout, stop_on_stdout)
+    else:
         try:
-            out_b, err_b = proc.communicate(timeout=10)
+            out_b, err_b = proc.communicate(input=stdin_bytes, timeout=timeout)
         except subprocess.TimeoutExpired:
-            out_b, err_b = b"", b""
+            timed_out = True
+            kill_process_tree(proc.pid)
+            try:
+                out_b, err_b = proc.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                out_b, err_b = b"", b""
 
     elapsed = round(time.monotonic() - t0, 3)
     stdout = out_b.decode("utf-8", errors="replace") if out_b else ""
@@ -238,7 +248,67 @@ def run_command(
         elapsed_sec=elapsed,
         timed_out=timed_out,
         command=list(cmd),
+        stopped_early=stopped_early,
     )
+
+
+def _communicate_watching(
+    proc: "subprocess.Popen[bytes]",
+    stdin_bytes: Optional[bytes],
+    timeout: float,
+    stop_on_stdout: Callable[[str], bool],
+) -> tuple[bytes, bytes, bool, bool]:
+    """Like `communicate`, but hands each stdout line to `stop_on_stdout` and kills the tree when it says so."""
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+    stop = threading.Event()
+
+    def feed() -> None:
+        try:
+            if stdin_bytes is not None and proc.stdin is not None:
+                proc.stdin.write(stdin_bytes)
+                proc.stdin.close()
+        except OSError:
+            pass  # the process ended or was killed before it read everything
+
+    def read_out() -> None:
+        assert proc.stdout is not None
+        for raw in iter(proc.stdout.readline, b""):
+            out_chunks.append(raw)
+            if not stop.is_set() and stop_on_stdout(raw.decode("utf-8", errors="replace")):
+                stop.set()
+
+    def read_err() -> None:
+        assert proc.stderr is not None
+        err_chunks.append(proc.stderr.read())
+
+    threads = [threading.Thread(target=fn, daemon=True) for fn in (feed, read_out, read_err)]
+    for th in threads:
+        th.start()
+    deadline = time.monotonic() + timeout
+    timed_out = False
+    while proc.poll() is None:
+        if stop.is_set():
+            kill_process_tree(proc.pid)
+            break
+        if time.monotonic() >= deadline:
+            timed_out = True
+            kill_process_tree(proc.pid)
+            break
+        time.sleep(0.02)
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        pass
+    for th in threads:
+        th.join(timeout=10)
+    for pipe in (proc.stdout, proc.stderr):
+        try:
+            if pipe is not None:
+                pipe.close()
+        except OSError:
+            pass
+    return b"".join(out_chunks), b"".join(err_chunks), timed_out, stop.is_set() and not timed_out
 
 
 def create_isolated_workdir(prefix: str = "ai4fpv_") -> Path:

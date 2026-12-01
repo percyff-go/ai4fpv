@@ -26,7 +26,7 @@ description: >
 3. **An induction counterexample is not a bug by default.** `trace_induct.vcd` starts from an arbitrary state. Find what is unreachable about step 0 and assert that invariant.
 4. **Observe internals with `probes` / `post_mem_probes` / `cutpoints`, never by editing the RTL.** Every probe wire declared in the harness must be bound in every run: an unbound one is a free input that changes each cycle. Treat the "Undriven wire(s) ... not bound" warning as an error.
 5. **Read the whole result, not just `status`.**
-   - `TIMEOUT`, `UNKNOWN`, `UNDECIDED`, `CANCELLED` and a per-property run with `all_proved=False` are not passes.
+   - `TIMEOUT`, `UNKNOWN`, `UNDECIDED`, `CANCELLED`, `NOT_PROVED` and a per-property run with `all_proved=False` are not passes.
    - A task declared `expect fail` (reachability) ends with `status="FAIL"` when it succeeds: read `expectation_met`.
    - `engine="abc bmc3"` can return `FAIL` with `cex_step` but no trace and no assertion name (an upstream witness-conversion defect). Re-run `smtbmc` at `depth=cex_step+2` to see what failed.
 6. **A proof holds for the model you proved.** Scaled parameters, cutpoints and stand-in models each need a stated reason why the result carries over. A Yosys proof says nothing about the synthesised hardware until one of the bridging options in `references/signoff.md` is done.
@@ -55,7 +55,8 @@ Label every assertion and cover (`a_no_overflow: assert (...)`), and note for ea
 1. **Cover:** `fv_run_sby(mode="cover", depth=30)`. Every cover reached; record `max_cover_step`.
 2. **BMC:** `fv_run_sby(mode="bmc", depth=max(20, max_cover_step + 5), required_min_depth=max_cover_step)`.
 3. **Unbounded, per property:** `fv_prove_per_property(files=[...], top=...)` elaborates once and proves each assertion on its own cone, with automatic fallback engines. Results carry `src` (`file:line`).
-4. **What is still open:** `fv_run_sby(mode="prove")` for k-induction with proved helper invariants, then parameter scaling or cutpoints.
+4. **What is still open:** helper invariants (`h_*` assertions). With a handful of helpers, re-run with `fv_prove_per_property(..., reuse_proved=True)` so open properties can rest on the helpers that were proved alone; with many helpers, or helpers that only hold together, `fv_run_sby(mode="prove")` first (`references/solver_escalation.md` §2 item 5 has the measured cost). Then parameter scaling or cutpoints.
+5. **Known invariant, proof still times out:** check it as a certificate with `fv_verify_certificate` (`references/certificate.md`).
 
 Engine choice, the run-time budget for deep BMC, and state-explosion remedies: `references/solver_escalation.md`.
 
@@ -81,4 +82,5 @@ Mutation gate, semantic bridging, then `fv_generate_report(run_ids=[...], ...)` 
 | `references/property_patterns.md` | write a harness: reset guard, handshake, FIFO data-integrity tracker, probe-binding rules, system-level deadlock, arbiter fairness (no CDC template exists) |
 | `references/solver_escalation.md` | pick an engine, plan a run deeper than ~40 steps or longer than a few minutes, face a large state count, or triage an induction failure |
 | `references/sec_and_bridging.md` | run any SEC, or need to argue that a proof applies to the synthesised netlist |
+| `references/certificate.md` | call `fv_verify_certificate`: what a certificate may contain, the model's signal names, what each failed obligation means |
 | `references/signoff.md` | run mutation checks or generate a report |

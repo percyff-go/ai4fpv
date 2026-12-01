@@ -1,8 +1,8 @@
-# AI4FPV (`v1.0.0-rc2`) — Thin MCP + Strong Skill for RTL Formal Verification
+# AI4FPV (`v1.0.0-rc3`) — Thin MCP + Strong Skill for RTL Formal Verification
 
 **AI4FPV** lets an AI coding agent (Claude Code, GitHub Copilot CLI) run RTL formal verification with the open-source **OSS CAD Suite** (`SymbiYosys`, `Yosys/Slang`, `ABC`, `Bitwuzla`, `Boolector`, `Yices`, `Z3`, `Pono`). It has two parts:
 
-- an **MCP server** (`fpv-mcp`, 13 tools) that runs `sby` and friends in isolated work directories and returns structured results plus the exact script it executed;
+- an **MCP server** (`fpv-mcp`, 14 tools) that runs `sby` and friends in isolated work directories and returns structured results plus the exact script it executed;
 - a **skill** (`rtl-fpv-workflow`) that tells the agent how to use those tools without drawing wrong conclusions: cover before BMC, induction counterexamples are not bugs, and so on.
 
 It is a transparent helper around mature upstream tools, not an automated sign-off platform.
@@ -56,7 +56,7 @@ python -m unittest discover -s tests
 ```
 About one minute; needs only the OSS CAD Suite.
 
-## Tools (13)
+## Tools (14)
 
 | Tool | Purpose |
 |---|---|
@@ -66,7 +66,8 @@ About one minute; needs only the OSS CAD Suite.
 | `fv_run_sby` | Isolated SBY run (existing `.sby`, or files + probes/cutpoints, `skip`, `extra_options`); `background=True` for long runs; reports `expectation_met` for `expect fail` tasks |
 | `fv_job_status` | Poll a background job: step reached so far, or the final result (`wait_sec` to block) |
 | `fv_job_cancel` | Cancel a background job and kill its process tree |
-| `fv_prove_per_property` | One elaboration, then each assertion proved separately (ABC PDR, fallback `abc dprove` / `pono`); each result carries `src` (`file:line`) |
+| `fv_prove_per_property` | One elaboration, then each assertion proved separately (ABC PDR, fallback `abc dprove` / `pono`, and `rIC3` where installed or on the SSH host); `reuse_proved=True` retries open ones with the proved ones as constraints; each result carries `src` (`file:line`) |
+| `fv_verify_certificate` | Check an inductive invariant you propose for one assertion (SMT-LIB `define-fun` only; z3 or bitwuzla); names the failed obligation and the state values of one failing case |
 | `fv_inspect_cex` | Counterexample VCD as a Markdown table: one row per clock cycle, caller-ordered columns, step windows |
 | `fv_run_sec_rtl` | RTL-vs-RTL sequential equivalence (multi-clock/reset, `valid_qualified_outputs`, counterexample VCD) |
 | `fv_run_sec_netlist` | RTL-vs-Synplify `.vm` equivalence with primitive audit; refuses unmodelled hard macros |
