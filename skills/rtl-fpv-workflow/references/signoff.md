@@ -20,6 +20,11 @@ A `PROVED` from `fv_verify_certificate` was made to pass by whoever wrote the in
 
 If the certificate still passes on the copy, it does not depend on the logic you changed: the proof is not about what you think it is about. Record the mutation and both results in the report.
 
+Also check two things that strengthen confidence in a certificate proof:
+
+- **Antecedent non-vacuity.** `reset window feasibility` checks that the reset prefix is satisfiable, not that every implication's trigger condition (`A` in `A |-> B`) is reachable under the invariant. Confirm each target property's antecedent is covered (`mode="cover"`) or satisfiable with the invariant. Check distinct pipeline-stage antecedents separately rather than conjoining them in one cycle (for example, an internal hit flag and its 1-cycle-registered output strobe may be mutually exclusive in the same cycle).
+- **Independent second solver (for high-criticality properties).** When a pure bit-vector certificate closes with `solver="bitwuzla"`, re-run the exact same `certificate_file` with `solver="z3"` to rule out a single-solver defect.
+
 ## 2. Semantic Bridging (does the proof say anything about the hardware?)
 
 A proof holds for Yosys's reading of the RTL. Record which of these closed the gap (details in `sec_and_bridging.md` §2):

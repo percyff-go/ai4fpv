@@ -43,7 +43,21 @@ Do not guess a name. Pass `model_out="model.smt2"` once and search that file: ev
 
 Function names must be plain identifiers that neither SMT-LIB nor the model uses. Helper functions of any signature are allowed and keep the invariant readable; every function of one state is evaluated for you when an obligation fails.
 
-`solver="z3"` handles integers (`bv2int`, `+`, `<=`), arrays and quantifiers. `solver="bitwuzla"` is faster on pure bit-vector certificates and rejects anything else.
+`solver="z3"` handles integers (`bv2int`, `+`, `<=`), arrays and quantifiers. `solver="bitwuzla"` is faster on pure bit-vector and array (`QF_AUFBV`) certificates and rejects anything else. When an invariant can be written without `Int` or `forall` (using `bvadd`, `bvsub`, `bvurem`, `extract` and finite unrolling), start with `solver="bitwuzla"` — on designs with multiple array memories it is typically 3–4x faster than `z3` — and keep `z3` as an independent second-solver cross-check.
+
+Two SMT-LIB pitfalls when generating a certificate by script:
+- `bitwuzla` rejects unary `(and x)` / `(or x)` and empty `(and)`: emit `x` directly for a single conjunct and `true` for an empty list.
+- If a synchronous memory read register was absorbed into the memory read port during elaboration, verify its name in `model_out` first, and either observe it via `probes` or express the relation directly through `(select (|<top>_m <mem>| s) <addr>)`.
+
+## Structural Patterns for 1-Inductive Certificates
+
+Most hard hardware proofs that stall IC3/k-induction reduce to a compact, quantifier-free 1-inductive invariant (often needing zero `step_lemmas`) built from a small set of recurring RTL structures:
+
+- **FSM stage as implicit history depth.** Before adding auxiliary history counters to the harness, check whether the FSM's own staging (`IDLE` → `WARMUP(0..k)` → `ACTIVE`) already encodes that a precondition has held for at least `H` consecutive cycles, and express the invariant piecewise by stage.
+- **Bounded write-pointer window on memories (no `forall`).** When reads trail a write pointer by a bounded offset `d ∈ [d_min, d_max]` (FIFOs, sliding/reorder buffers), unroll `j = 1..H` over `(select (|<top>_m mem| s) (bvsub wp #b...))` for only the control/tag bits needed by the property. That stays in `QF_AUFBV` and keeps `bitwuzla` fast.
+- **Registered read-pipeline propagation.** For multi-stage synchronous memory reads (`rd_addr` → `r1` → `r2`), gate each stage by its pipeline-valid/prime counter and link each stage's tag bit to the phase expected `1`, `2`, … cycles after the read address was issued.
+- **One-cycle fault / drop-out boundary.** When an upstream sub-block can drop a ready/lock condition one cycle before the downstream FSM exits its active state, requiring "active ⇒ upstream valid" breaks consecution on that cycle. Allow the 1-cycle overlap explicitly and bound any in-flight flags or counters using the fault's trigger condition.
+- **Twin-register equivalence.** When two registers share the exact same next-state logic across all branches, assert `(= reg_a reg_b)` in the invariant to prune unreachable combinations.
 
 ## What is checked, and what a failure means
 
@@ -62,7 +76,7 @@ On `NOT_PROVED`, `state_values` holds, for x / y / z, the registers that differ 
 ## Working rules
 
 - **Say the argument in words first.** One sentence per conjunct: why can the design never leave it? A conjunct you cannot explain is a guess, and the counter-model will send you in circles.
-- **Step lemmas are for the solver, not for the proof.** The proof is the invariant. A lemma splits one hard consecution query into easy ones: "occupancy in y = occupancy in x + push − pop", "slot j in y is slot j or j+1 of x". Order them so each can use the ones before it.
+- **Aim for 1-inductive first; add step lemmas only when consecution stalls.** A self-contained 1-inductive invariant with `step_lemmas=[]` is simpler to maintain and often closes directly in `bitwuzla`. Step lemmas are for the solver, not for the proof: add them only when a single consecution query times out or returns `unknown` ("occupancy in y = occupancy in x + push − pop", "slot j in y is slot j or j+1 of x"), ordered so each can use the ones before it.
 - **Stop when it stops moving.** If two rounds in a row fail at the same obligation and the counter-model shows the same kind of state, stop. Report the invariant so far, the failing obligation and the state values. Do not keep adding conjuncts to make one counter-model go away.
 - **`warmup`** is the number of transitions after reset before the invariant must hold (default 2: the reset step and one more). Raise it only when reset really takes longer; every step of it is checked without the invariant.
 - **Never** weaken the harness to get a pass: no added `assume`, no removed assertion.
