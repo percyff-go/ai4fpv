@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import json
 import re
+import shlex
 import shutil
 import time
 from pathlib import Path
@@ -183,16 +185,23 @@ def _parse_sby_output(output: str) -> dict[str, Any]:
             covers.append({"name": m.group(1), "src": m.group(2), "step": int(m.group(3))})
 
     failed_asserts: list[dict[str, Any]] = []
-    for m in re.finditer(
-        r"Assert failed in\s+(\S+):\s+(\S+)\s+\(([^)]+)\)", output
-    ):
-        failed_asserts.append({"module": m.group(1), "src": m.group(2), "cell": m.group(3)})
+    last_bmc_step: Optional[int] = None
+    for raw_ln in output.splitlines():
+        m_step = re.search(r"Checking assertions in step (\d+)", raw_ln)
+        if m_step:
+            last_bmc_step = int(m_step.group(1))
+        m_af = re.search(r"Assert failed in\s+(\S+):\s+(\S+)\s+\(([^)]+)\)", raw_ln)
+        if m_af:
+            entry: dict[str, Any] = {"module": m_af.group(1), "src": m_af.group(2), "cell": m_af.group(3)}
+            if last_bmc_step is not None:
+                entry["step"] = last_bmc_step
+            failed_asserts.append(entry)
     for m in re.finditer(
         r"failed assertion\s+(\S+)\s+at\s+(\S+)\s+step\s+(\d+)", output, re.IGNORECASE
     ):
         failed_asserts.append({"cell": m.group(1), "src": m.group(2), "step": int(m.group(3))})
 
-    induct_failed = bool(re.search(r"Temporal induction failed|trace_induct\.vcd", output))
+    induct_failed = bool(re.search(r"Temporal induction failed|trace_induct\.vcd|trace_induct\.yw", output))
 
     # ABC engines (abc bmc3 / pdr) report a counterexample as a miter frame. SBY then converts
     # the AIGER witness; if that conversion crashes SBY ends in ERROR even though a real
@@ -200,14 +209,32 @@ def _parse_sby_output(output: str) -> dict[str, Any]:
     abc_cex = [int(x) for x in re.findall(r"Output \d+ of miter .* was asserted in frame (\d+)", output)]
 
     undriven: list[str] = []
+    undriven_details: list[tuple[str, str]] = []
+    seen_undriven_pairs: set[tuple[str, str]] = set()
     for m in re.finditer(r"Warning: Wire (\S+?)\.\\?(\S+?)(?: \[\d+\])? is used but has no driver", output):
-        if m.group(2) not in undriven:
-            undriven.append(m.group(2))
+        mod, wire = m.group(1), m.group(2)
+        if wire not in undriven:
+            undriven.append(wire)
+        if (mod, wire) not in seen_undriven_pairs:
+            seen_undriven_pairs.add((mod, wire))
+            undriven_details.append((mod, wire))
+
+    assert_steps = [a["step"] for a in failed_asserts if isinstance(a.get("step"), int)]
+    if assert_steps:
+        cex_step: Optional[int] = min(assert_steps)
+    elif abc_cex:
+        cex_step = abc_cex[-1]
+    elif (status == "FAIL" or failed_asserts) and bmc_steps:
+        cex_step = max(bmc_steps)
+    else:
+        cex_step = None
 
     return {
         "sby_rc": sby_rc,
         "abc_cex_frame": abc_cex[-1] if abc_cex else None,
+        "cex_step": cex_step,
         "undriven_wires": undriven,
+        "undriven_wire_details": undriven_details,
         "status": status,
         "max_bmc_step": max(bmc_steps) if bmc_steps else None,
         "max_pdr_frame": max(pdr_frames) if pdr_frames else None,
@@ -230,20 +257,32 @@ _SBY_KEY_RE = re.compile(
     r"ERROR|Warning|Assert failed|failed assertion|Reached cover|Unreached cover|asserted in frame|"
     r"DONE \(|summary:|Traceback|Error",
 )
+_TRACEBACK_END_RE = re.compile(r"^(?:engine_\d+(?:\.\w+)?:\s*)?[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception)(?::|$)")
 
 
-def condense_sby_log(output: str, max_lines: int = 30, *, failed: bool = False) -> str:
+def condense_sby_log(
+    output: str,
+    max_lines: int = 30,
+    *,
+    failed: bool = False,
+    suppress_known_aiw2yw: bool = False,
+) -> str:
     """
     Shrink raw SBY output for an LLM context window.
 
     Drops the per-line `SBY hh:mm:ss [<temp dir>]` prefix and file-copy bookkeeping, collapses
-    the per-step progress lines to the last two of each run, reports each undriven wire once
-    instead of once per bit, and returns the last `max_lines` lines. For non-PASS runs the
-    ERROR / Warning / assertion lines from anywhere in the log are listed first.
+    the per-step progress lines to the last two of each run, reports each undriven wire /
+    `$anyseq` bit-group once instead of once per bit, deduplicates identical Warning lines,
+    optionally collapses the known `yosys-witness aiw2yw` Python traceback, and returns the
+    last `max_lines` lines. For non-PASS runs the ERROR / Warning / assertion lines from
+    earlier in the log (excluding duplicates already in the tail) are listed first.
     """
     cleaned: list[str] = []
     step_run: list[str] = []
     seen_undriven: set[str] = set()
+    seen_anyseq: set[str] = set()
+    seen_warnings: set[str] = set()
+    in_aiw2yw_tb = False
 
     def flush_steps() -> None:
         if len(step_run) > 2:
@@ -256,12 +295,41 @@ def condense_sby_log(output: str, max_lines: int = 30, *, failed: bool = False) 
         if not line.strip() or _SBY_NOISE_RE.match(line):
             continue
         line = _SBY_WORKDIR_RE.sub("<work>", line)
+        if suppress_known_aiw2yw:
+            if not in_aiw2yw_tb and "Traceback (most recent call last):" in line:
+                flush_steps()
+                in_aiw2yw_tb = True
+                cleaned.append("... (known yosys-witness aiw2yw traceback omitted; see warnings)")
+                continue
+            if in_aiw2yw_tb:
+                if _TRACEBACK_END_RE.match(line):
+                    in_aiw2yw_tb = False
+                    continue
+                if (
+                    re.match(r"^(?:engine_\d+(?:\.\w+)?:\s*)?\s", line)
+                    or "File \"" in line
+                    or "aiw2yw" in line
+                    or line.startswith("engine_")
+                    and ("File " in line or "    " in line)
+                ):
+                    continue
+                in_aiw2yw_tb = False
         m_drv = re.search(r"Wire (\S+?)(?: \[\d+\])? is used but has no driver", line)
         if m_drv:
             if m_drv.group(1) in seen_undriven:
                 continue
             seen_undriven.add(m_drv.group(1))
             line = re.sub(r" \[\d+\] is used", " is used", line)
+        m_any = re.search(r"Treating undriven bit (\S+?)(?: \[\d+\])? like \$anyseq", line)
+        if m_any:
+            if m_any.group(1) in seen_anyseq:
+                continue
+            seen_anyseq.add(m_any.group(1))
+            line = re.sub(r" \[\d+\] like \$anyseq", " like $anyseq", line)
+        if "Warning:" in line:
+            if line in seen_warnings:
+                continue
+            seen_warnings.add(line)
         if _SBY_STEP_RE.search(line):
             step_run.append(line)
             continue
@@ -273,10 +341,11 @@ def condense_sby_log(output: str, max_lines: int = 30, *, failed: bool = False) 
     tail = cleaned[-n:]
     if not failed or len(cleaned) <= n:
         return "\n".join(tail)
+    tail_set = set(tail)
     head_region = cleaned[:-n]
     key: list[str] = []
     for line in head_region:
-        if _SBY_KEY_RE.search(line) and line not in key:
+        if _SBY_KEY_RE.search(line) and line not in key and line not in tail_set:
             key.append(line)
     parts: list[str] = []
     if key:
@@ -394,6 +463,76 @@ def generate_sby_text(
     return resolved_fe, sby_text
 
 
+def _replay_yw_traces(
+    out_dir: Path,
+    top: str,
+    *,
+    config: FPVConfig = DEFAULT_CONFIG,
+    control: Optional[RunControl] = None,
+) -> list[str]:
+    """
+    Replay any `.yw` witness files under `out_dir` into `.vcd` traces via `yosys sim`.
+
+    `yosys-smtbmc` writes `.vcd` by querying the SMT solver for every internal net on every cycle
+    (minutes on wide designs), while `.yw` only queries inputs/init state (<1s) and `yosys sim`
+    reconstructs the full VCD in well under a second.
+    """
+    yw_files = sorted(out_dir.rglob("*.yw"))
+    if not yw_files:
+        return []
+    il_path = out_dir / "model" / "design_prep.il"
+    if not il_path.exists():
+        il_path = out_dir / "model" / "design.il"
+    if not il_path.exists():
+        return ["Fast VCD replay skipped: SBY model RTLIL (design_prep.il) was not found."]
+
+    replay_warnings: list[str] = []
+    yosys = config.tool_path("yosys")
+    il_arg = to_posix_path(il_path)
+    for yw in yw_files:
+        vcd = yw.with_suffix(".vcd")
+        if vcd.exists():
+            continue
+        script = f"read_rtlil {il_arg}; sim -r {to_posix_path(yw)} -vcd {to_posix_path(vcd)} {top}"
+        sr = run_command(
+            [yosys, "-q", "-p", script],
+            cwd=out_dir.parent,
+            timeout_sec=120,
+            config=config,
+            control=control,
+        )
+        if sr.returncode != 0 or not vcd.exists():
+            err = (sr.stderr or sr.stdout).strip().splitlines()
+            detail = err[-1] if err else f"rc={sr.returncode}"
+            replay_warnings.append(f"Fast VCD replay failed for {yw.name} ({detail}); no VCD generated for it.")
+    return replay_warnings
+
+
+def _build_remote_sby_script(*, fast_vcd: bool, top: str) -> str:
+    if not fast_vcd:
+        return "sby -f -d sby_out job.sby"
+    q_top = shlex.quote(top)
+    return (
+        "sby -f -d sby_out job.sby; rc=$?; "
+        "il=sby_out/model/design_prep.il; [ -f \"$il\" ] || il=sby_out/model/design.il; "
+        "if [ -f \"$il\" ]; then "
+        "  for yw in sby_out/engine_*/*.yw; do "
+        "    [ -f \"$yw\" ] || continue; "
+        "    vcd=\"${yw%.yw}.vcd\"; "
+        "    [ -f \"$vcd\" ] && continue; "
+        f"    yosys -q -p \"read_rtlil $il; sim -r $yw -vcd $vcd \"'{top}' || true; "
+        "  done; "
+        "fi; "
+        "exit $rc"
+    ) if "'" not in top else (
+        f"sby -f -d sby_out job.sby; rc=$?; "
+        f"il=sby_out/model/design_prep.il; [ -f \"$il\" ] || il=sby_out/model/design.il; "
+        f"if [ -f \"$il\" ]; then for yw in sby_out/engine_*/*.yw; do "
+        f"[ -f \"$yw\" ] || continue; vcd=\"${{yw%.yw}}.vcd\"; [ -f \"$vcd\" ] && continue; "
+        f"yosys -q -p \"read_rtlil $il; sim -r $yw -vcd $vcd {q_top}\" || true; done; fi; exit $rc"
+    )
+
+
 def run_sby(
     *,
     sby_file: Optional[str | Path] = None,
@@ -421,6 +560,7 @@ def run_sby(
     keep_traces: bool = True,
     skip: Optional[int] = None,
     extra_options: Optional[Sequence[str]] = None,
+    strict_probes: bool = False,
     log_lines: int = 30,
     control: Optional[RunControl] = None,
     config: FPVConfig = DEFAULT_CONFIG,
@@ -430,8 +570,9 @@ def run_sby(
     structured parameters. Runs in an isolated workspace with hard process-tree timeout.
 
     `skip` (bmc/cover only) and `extra_options` add lines to the generated `[options]` section.
-    `keep_traces=False` also turns SBY's VCD writing off (`vcd off`). SBY still writes its
-    testbench / constraint / witness files; those cannot be disabled through SBY options.
+    For single-clock declarative `smtbmc` runs with `keep_traces=True`, SBY runs with `vcd off`
+    (emitting `.yw` in <1s) and `yosys sim` replays the `.yw` witness into `.vcd`, avoiding
+    `yosys-smtbmc`'s slow per-net SMT model-evaluation VCD loop.
     """
     if not sby_file and (not files or not top):
         raise ValueError("Provide either sby_file OR both files and top.")
@@ -442,6 +583,7 @@ def run_sby(
     if control is not None:
         control.workdir = workdir
     stage_notes: list[str] = []
+    replay_notes: list[str] = []
     retain = False
     try:
         resolved_fe = frontend
@@ -487,6 +629,9 @@ def run_sby(
             traces = _collect_traces(trace_root)
         else:
             hdl_local, aux_local, file_map = _stage_files_unique(files or [], aux_files, workdir, stage_notes)
+            use_fast_vcd = bool(
+                keep_traces and not multiclock and eff_engine.strip().startswith("smtbmc") and top
+            )
 
             resolved_fe, sby_text = generate_sby_text(
                 hdl_local,
@@ -507,7 +652,7 @@ def run_sby(
                 expect=expect,
                 timeout_sec=timeout_sec,
                 skip=skip,
-                write_vcd=keep_traces,
+                write_vcd=(keep_traces and not use_fast_vcd),
                 extra_options=extra_options,
                 use_basenames=True,
                 resolve_local_engine=(target == "local"),
@@ -521,10 +666,11 @@ def run_sby(
             if target == "testhost":
                 remote_res = run_remote_bundle(
                     file_map,
-                    "sby -f -d sby_out job.sby",
+                    _build_remote_sby_script(fast_vcd=use_fast_vcd, top=top or ""),
                     ssh_host=ssh_host,
                     timeout_sec=timeout_sec,
                     fetch_vcds=keep_traces,
+                    control=control,
                     config=config,
                 )
                 res = remote_res.run
@@ -533,10 +679,13 @@ def run_sby(
                 out_dir = workdir / "sby_out"
                 cmd = [config.tool_path("sby"), "-f", "-d", str(out_dir), str(gen_sby)]
                 res = run_command(cmd, cwd=workdir, timeout_sec=timeout_sec, config=config, control=control)
+                if use_fast_vcd and not res.timed_out and not (control is not None and control.cancelled):
+                    replay_notes.extend(_replay_yw_traces(out_dir, top or "", config=config, control=control))
                 traces = _collect_traces(out_dir)
 
         parsed = _parse_sby_output(res.combined_output)
-        warnings: list[str] = list(stage_notes)
+        warnings: list[str] = list(stage_notes) + list(replay_notes)
+        abc_aiw2yw_crash = False
         if res.timed_out:
             parsed["status"] = "TIMEOUT"
         elif control is not None and control.cancelled:
@@ -544,6 +693,7 @@ def run_sby(
         elif parsed["status"] == "ERROR" and parsed["abc_cex_frame"] is not None:
             # A real counterexample was found; only SBY's witness post-processing failed.
             parsed["status"] = "FAIL"
+            abc_aiw2yw_crash = True
             warnings.append(
                 f"The ABC engine found a counterexample at frame {parsed['abc_cex_frame']}, but SBY failed while "
                 "converting the AIGER witness, so no VCD and no failing-assertion name are available. (Known "
@@ -573,19 +723,47 @@ def run_sby(
             )
 
         bound = {k.split("[")[0].strip() for k in {**(probes or {}), **(post_mem_probes or {})}}
-        unbound = [w for w in parsed["undriven_wires"] if w not in bound]
-        if unbound:
+        top_unbound: list[str] = []
+        dut_undriven: list[str] = []
+        for mod, wire in parsed["undriven_wire_details"]:
+            if wire in bound:
+                continue
+            is_top_wire = (mod == top and "." not in wire) if top else ("." not in wire)
+            if is_top_wire:
+                if wire not in top_unbound:
+                    top_unbound.append(wire)
+            else:
+                label = f"{mod}.{wire}" if (top and mod != top and not wire.startswith(mod + ".")) else wire
+                if label not in dut_undriven:
+                    dut_undriven.append(label)
+
+        strict_probe_error: Optional[str] = None
+        if top_unbound:
             warnings.append(
-                f"Undriven wire(s) {unbound} are read by the design but have no driver and are not bound by "
+                f"Top-level harness wire(s) {top_unbound} have no driver and are not bound by "
                 "`probes` / `post_mem_probes`. Formal treats them as FREE inputs that may change every cycle, "
                 "which can produce false failures or vacuous passes. Bind every declared probe wire."
+            )
+            if strict_probes and parsed["status"] not in ("TIMEOUT", "CANCELLED"):
+                parsed["status"] = "ERROR"
+                expectation_met = False
+                strict_probe_error = (
+                    f"strict_probes=True: failing run because top-level probe wire(s) {top_unbound} are unbound."
+                )
+                warnings.append(strict_probe_error)
+        if dut_undriven:
+            warnings.append(
+                f"Internal DUT undriven wire(s)/output(s) reported by Yosys (not top-level harness probes): "
+                f"{dut_undriven}."
             )
 
         # Retain only lightweight VCD traces in a dedicated small dir; remove bulky solver artifacts
         final_traces: list[str] = []
+        trace_dir: Optional[Path] = None
         if keep_traces and traces:
             if target == "testhost":
                 final_traces = traces
+                trace_dir = Path(traces[0]).parent
             else:
                 trace_dir = retain_artifact_dir(create_isolated_workdir("ai4fpv_cex_"))
                 for t in traces:
@@ -594,10 +772,10 @@ def run_sby(
                     shutil.copy2(src_t, dst_t)
                     final_traces.append(str(dst_t))
 
-        # For non-PASS runs keep the complete raw log next to the traces instead of in the reply.
+        # For any non-PASS run with keep_traces=True (local or remote), save full raw log next to traces.
         log_file: Optional[str] = None
-        if keep_traces and target != "testhost" and parsed["status"] != "PASS":
-            if not final_traces:
+        if keep_traces and parsed["status"] != "PASS":
+            if trace_dir is None:
                 trace_dir = retain_artifact_dir(create_isolated_workdir("ai4fpv_cex_"))
             try:
                 log_path = trace_dir / "sby_full.log"
@@ -620,9 +798,15 @@ def run_sby(
         if eff_mode == "cover" and parsed["status"] == "PASS" and not parsed["covers_reached"]:
             warnings.append("Cover mode returned PASS but no cover step line was parsed; verify cover statements exist.")
 
-        log_tail = condense_sby_log(res.combined_output, log_lines, failed=parsed["status"] != "PASS")
-        return {
-            "cex_step": parsed["abc_cex_frame"],
+        log_tail = condense_sby_log(
+            res.combined_output,
+            log_lines,
+            failed=parsed["status"] != "PASS",
+            suppress_known_aiw2yw=abc_aiw2yw_crash,
+        )
+        sby_sha = hashlib.sha256(executed_sby_text.encode("utf-8")).hexdigest()[:16]
+        out: dict[str, Any] = {
+            "cex_step": parsed["cex_step"],
             "log_file": log_file,
             "status": parsed["status"],
             "expected_status": expected_status,
@@ -644,9 +828,13 @@ def run_sby(
             "failed_assertions": parsed["failed_assertions"],
             "trace_files": final_traces,
             "warnings": warnings,
+            "generated_sby_sha": sby_sha,
             "generated_sby": executed_sby_text,
             "log_tail": log_tail,
         }
+        if strict_probe_error:
+            out["error"] = strict_probe_error
+        return out
     finally:
         if not retain:
             cleanup_workdir(workdir)

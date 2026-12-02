@@ -137,7 +137,11 @@ class RunControl:
     def __init__(self) -> None:
         self.cancelled = False
         self.workdir: Optional[Path] = None
+        self.remote_host: Optional[str] = None
+        self.remote_dir: Optional[str] = None
         self._procs: list["subprocess.Popen[bytes]"] = []
+        self._live_lines: list[str] = []
+        self._cancel_hooks: list[Callable[[], None]] = []
         self._lock = threading.Lock()
 
     def attach(self, proc: "subprocess.Popen[bytes]") -> None:
@@ -149,13 +153,41 @@ class RunControl:
             # Cancelled between two commands of the same tool call: stop the new one at once.
             kill_process_tree(proc.pid)
 
+    def add_cancel_hook(self, fn: Callable[[], None]) -> None:
+        with self._lock:
+            already_cancelled = self.cancelled
+            if not already_cancelled:
+                self._cancel_hooks.append(fn)
+        if already_cancelled:
+            try:
+                fn()
+            except Exception:
+                pass
+
+    def append_live_line(self, line: str) -> None:
+        with self._lock:
+            self._live_lines.append(line.rstrip("\r\n"))
+            if len(self._live_lines) > 2000:
+                del self._live_lines[: len(self._live_lines) - 2000]
+
+    def live_output(self) -> str:
+        with self._lock:
+            return "\n".join(self._live_lines)
+
     def cancel(self) -> None:
         with self._lock:
             self.cancelled = True
             procs = list(self._procs)
+            hooks = list(self._cancel_hooks)
+            self._cancel_hooks.clear()
         for proc in procs:
             if proc.poll() is None:
                 kill_process_tree(proc.pid)
+        for fn in hooks:
+            try:
+                fn()
+            except Exception:
+                pass
 
 
 # Control of the tool invocation running in the current context. The MCP server sets it around
@@ -176,11 +208,13 @@ def run_command(
     stdin_bytes: Optional[bytes] = None,
     control: Optional[RunControl] = None,
     stop_on_stdout: Optional[Callable[[str], bool]] = None,
+    on_stdout: Optional[Callable[[str], None]] = None,
 ) -> RunResult:
     """
     Run a command with reliable process-tree timeout enforcement.
     `stop_on_stdout` is called with each stdout line as it arrives; when it returns True the
     process tree is killed and the result has `stopped_early` set (output so far is kept).
+    `on_stdout` receives each stdout/stderr line as it arrives for live progress reporting.
     """
     timeout = timeout_sec if timeout_sec is not None else config.default_timeout_sec
     env = config.build_env()
@@ -223,8 +257,10 @@ def run_command(
 
     timed_out = False
     stopped_early = False
-    if stop_on_stdout is not None:
-        out_b, err_b, timed_out, stopped_early = _communicate_watching(proc, stdin_bytes, timeout, stop_on_stdout)
+    if stop_on_stdout is not None or on_stdout is not None:
+        out_b, err_b, timed_out, stopped_early = _communicate_watching(
+            proc, stdin_bytes, timeout, stop_on_stdout, on_stdout
+        )
     else:
         try:
             out_b, err_b = proc.communicate(input=stdin_bytes, timeout=timeout)
@@ -256,9 +292,10 @@ def _communicate_watching(
     proc: "subprocess.Popen[bytes]",
     stdin_bytes: Optional[bytes],
     timeout: float,
-    stop_on_stdout: Callable[[str], bool],
+    stop_on_stdout: Optional[Callable[[str], bool]],
+    on_stdout: Optional[Callable[[str], None]] = None,
 ) -> tuple[bytes, bytes, bool, bool]:
-    """Like `communicate`, but hands each stdout line to `stop_on_stdout` and kills the tree when it says so."""
+    """Like `communicate`, streaming stdout/stderr lines to `on_stdout` and/or `stop_on_stdout`."""
     out_chunks: list[bytes] = []
     err_chunks: list[bytes] = []
     stop = threading.Event()
@@ -275,12 +312,20 @@ def _communicate_watching(
         assert proc.stdout is not None
         for raw in iter(proc.stdout.readline, b""):
             out_chunks.append(raw)
-            if not stop.is_set() and stop_on_stdout(raw.decode("utf-8", errors="replace")):
+            text = raw.decode("utf-8", errors="replace")
+            if on_stdout is not None:
+                on_stdout(text)
+            if stop_on_stdout is not None and not stop.is_set() and stop_on_stdout(text):
                 stop.set()
 
     def read_err() -> None:
         assert proc.stderr is not None
-        err_chunks.append(proc.stderr.read())
+        if on_stdout is not None:
+            for raw in iter(proc.stderr.readline, b""):
+                err_chunks.append(raw)
+                on_stdout(raw.decode("utf-8", errors="replace"))
+        else:
+            err_chunks.append(proc.stderr.read())
 
     threads = [threading.Thread(target=fn, daemon=True) for fn in (feed, read_out, read_err)]
     for th in threads:

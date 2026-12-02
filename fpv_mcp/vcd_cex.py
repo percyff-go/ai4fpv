@@ -28,6 +28,8 @@ def parse_vcd(vcd_path: str | Path) -> dict[str, Any]:
     signal_widths: dict[str, int] = {}
     values: dict[str, dict[int, str]] = {}
     times: list[int] = []
+    version = ""
+    in_version = False
     cur_t = 0
 
     with path.open("r", encoding="utf-8", errors="replace") as fh:
@@ -35,7 +37,21 @@ def parse_vcd(vcd_path: str | Path) -> dict[str, Any]:
             line = raw.strip()
             if not line:
                 continue
-            if line.startswith("$scope"):
+            if in_version:
+                if "$end" in line:
+                    version = (version + " " + line.replace("$end", "")).strip()
+                    in_version = False
+                else:
+                    version = (version + " " + line).strip()
+                continue
+            if line.startswith("$version"):
+                rest = line[len("$version") :].strip()
+                if "$end" in rest:
+                    version = rest.replace("$end", "").strip()
+                else:
+                    version = rest
+                    in_version = True
+            elif line.startswith("$scope"):
                 parts = line.split()
                 if len(parts) >= 3:
                     scope.append(parts[2])
@@ -73,6 +89,7 @@ def parse_vcd(vcd_path: str | Path) -> dict[str, Any]:
     uniq_times = sorted(set(times))
     return {
         "path": str(path),
+        "version": version,
         "times": uniq_times,
         "signals": sorted(signal_widths.keys()),
         "widths": signal_widths,
@@ -174,11 +191,15 @@ def inspect_cex(
     else:
         selected = _match_signals(all_sigs, signals, max_signals, include_witness, unmatched, origin)
 
-    # Which timestamps are real clock cycles? smtbmc writes step k at time k*P and the clock-low
-    # half step at k*P + P/2. Detect that layout instead of assuming a particular cycle_width.
+    # Which timestamps are real clock cycles? Both smtbmc (`smt_clock`) and `yosys sim -r trace.yw`
+    # (`$version Yosys`) emit step k at k*P and a clock-low half-step at k*P + P/2.
     sample_times = times
     half_step = None
-    if len(times) >= 3 and any(s.endswith("smt_clock") for s in all_sigs):
+    is_half_step_vcd = (
+        any(s.endswith("smt_clock") for s in all_sigs)
+        or "yosys" in str(parsed.get("version") or "").lower()
+    )
+    if len(times) >= 3 and is_half_step_vcd:
         deltas = {b - a for a, b in zip(times, times[1:])}
         if len(deltas) == 1:
             half_step = deltas.pop()
@@ -198,14 +219,17 @@ def inspect_cex(
     total_steps = len(step_rows)
     lo = max(0, start_step) if start_step is not None else 0
     hi = min(total_steps - 1, end_step) if end_step is not None else total_steps - 1
-    window = list(range(lo, hi + 1))
+    raw_window = list(range(lo, hi + 1))
+    window = list(raw_window)
 
     # Drop rows identical to the previously shown one (always keep the window's first and last row)
+    unchanged_rows_omitted = 0
     if changes_only and window:
         kept = [window[0]]
         for idx in window[1:]:
             if step_rows[idx] != step_rows[kept[-1]] or idx == window[-1]:
                 kept.append(idx)
+        unchanged_rows_omitted = len(window) - len(kept)
         window = kept
 
     # Still too long: show the head and the tail, and say exactly which steps were left out
@@ -222,12 +246,33 @@ def inspect_cex(
     else:
         display_indices = window
 
-    # Build compact Markdown table
+    # Build compact Markdown table; strip a redundant shared top-level prefix unless the caller
+    # explicitly included that prefix in `signals`.
     alias_map = aliases or {}
+    unaliased = [
+        s for s in selected
+        if not (alias_map.get(s) or alias_map.get(origin.get(s, "")) or alias_map.get(s.split(".")[-1]))
+    ]
+    common_prefix_stripped: Optional[str] = None
+    if len(unaliased) >= 2 and all("." in s for s in unaliased):
+        prefixes = {s.split(".", 1)[0] for s in unaliased}
+        if len(prefixes) == 1:
+            cand_prefix = next(iter(prefixes))
+            caller_used_prefix = any(origin.get(s, "").startswith(cand_prefix + ".") for s in unaliased)
+            stripped = [s[len(cand_prefix) + 1 :] for s in unaliased]
+            if not caller_used_prefix and len(set(stripped)) == len(stripped):
+                common_prefix_stripped = cand_prefix
+
     short_names = []
     for s in selected:
         alias = alias_map.get(s) or alias_map.get(origin.get(s, "")) or alias_map.get(s.split(".")[-1])
-        short_names.append(alias or (".".join(s.split(".")[-2:]) if "." in s else s))
+        if alias:
+            short_names.append(alias)
+        elif common_prefix_stripped and s.startswith(common_prefix_stripped + "."):
+            rest = s[len(common_prefix_stripped) + 1 :]
+            short_names.append(".".join(rest.split(".")[-2:]) if "." in rest else rest)
+        else:
+            short_names.append(".".join(s.split(".")[-2:]) if "." in s else s)
     header = "| step | " + " | ".join(short_names) + " |"
     sep = "|---:|" + "|".join("---" for _ in short_names) + "|"
     md_lines = [header, sep]
@@ -245,6 +290,8 @@ def inspect_cex(
     # changes (an FSM parked in an unused encoding). only_changing_signals drops exactly those from
     # the table, so report them separately instead of letting step_0_state look complete.
     extra: dict[str, Any] = {}
+    if common_prefix_stripped:
+        extra["common_prefix_stripped"] = common_prefix_stripped
     diagnosis_hint = ""
     if is_induct:
         diagnosis_hint = (
@@ -274,6 +321,15 @@ def inspect_cex(
             "are legal protocol inputs; if legal, check whether the failing assertion reflects an RTL bug or a harness bug."
         )
 
+    base_sampling = "one row per clock cycle" if half_step is not None else "one row per VCD timestamp"
+    if unchanged_rows_omitted > 0:
+        sampling_desc = (
+            f"{base_sampling} (changes_only: {unchanged_rows_omitted} unchanged step(s) omitted; "
+            "pass changes_only=False to show every step)"
+        )
+    else:
+        sampling_desc = base_sampling
+
     return {
         "ok": True,
         "vcd_path": str(vcd_path),
@@ -284,8 +340,9 @@ def inspect_cex(
         "displayed_signals": selected,
         "unmatched_patterns": unmatched,
         "rows_shown": sum(1 for i in display_indices if i != -1),
+        "unchanged_rows_omitted": unchanged_rows_omitted,
         "omitted_steps": omitted_steps,
-        "sampling": "one row per clock cycle" if half_step is not None else "one row per VCD timestamp",
+        "sampling": sampling_desc,
         "witness_signal_count": len(witness_sigs),
         "step_0_state": step0_state,
         **extra,

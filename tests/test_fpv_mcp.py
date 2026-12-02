@@ -1706,6 +1706,149 @@ class TestAI4FPVLocalE2E(unittest.TestCase):
             cleanup_all_retained()
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_21_field_report_round2_fixes(self) -> None:
+        """Round-2 field-report fixes: fast yw->vcd, probe/DUT split + strict_probes, ABC condensing,
+        generated_sby dedup, cex_step consistency, CEX table readability, structured MCP errors."""
+        import asyncio
+
+        from fpv_mcp import sby_engine, server
+        from fpv_mcp.server import fv_job_status
+
+        tmp = Path(tempfile.mkdtemp(prefix="ai4fpv_test_r2_"))
+        try:
+            # 1. DUT internal undriven wire vs top-level unbound probe + strict_probes + fast VCD + cex_step
+            sv = tmp / "r2.sv"
+            sv.write_text(
+                "module sub_r2(input logic clk, input logic rst, output logic o, output logic dead_out);\n"
+                "  logic [3:0] c;\n"
+                "  always_ff @(posedge clk) if (rst) c <= 4'd0; else c <= c + 4'd1;\n"
+                "  assign o = c[3];\n"
+                "endmodule\n"
+                "module fv_r2(input logic clk, input logic rst);\n"
+                "  logic o, dead_out_w;\n"
+                "  wire [3:0] p_q;\n"
+                "  wire p_missing;\n"
+                "  sub_r2 dut(.clk(clk), .rst(rst), .o(o), .dead_out(dead_out_w));\n"
+                "  reg f_pv = 1'b0;\n"
+                "  always @(posedge clk) f_pv <= 1'b1;\n"
+                "  always @(*) if (!f_pv) assume (rst);\n"
+                "  always @(posedge clk) if (f_pv) assume (!rst);\n"
+                "  always @(posedge clk) if (f_pv && !rst) a_lt5: assert (p_q < 4'd5 || p_missing);\n"
+                "  always @(posedge clk) c_o: cover (o);\n"
+                "endmodule\n",
+                encoding="utf-8",
+            )
+
+            # strict_probes=True fails on top-level unbound `p_missing`
+            strict_fail = fv_run_sby(
+                files=[str(sv)], top="fv_r2", mode="bmc", depth=8, engine="smtbmc boolector",
+                probes={"p_q": "dut.c"}, strict_probes=True, keep_traces=False,
+            )
+            self.assertEqual(strict_fail["status"], "ERROR", strict_fail)
+            self.assertIn("p_missing", strict_fail["error"])
+
+            # Without p_missing, DUT internal undriven `dead_out` does NOT trigger strict_probes failure
+            sv_clean = tmp / "r2_clean.sv"
+            sv_clean.write_text(
+                "module sub_r2c(input logic clk, input logic rst, output logic o, output logic dead_out);\n"
+                "  logic [3:0] c;\n"
+                "  always_ff @(posedge clk) if (rst) c <= 4'd0; else c <= c + 4'd1;\n"
+                "  assign o = c[3];\n"
+                "endmodule\n"
+                "module fv_r2c(input logic clk, input logic rst);\n"
+                "  logic o, dead_w;\n"
+                "  wire [3:0] p_q;\n"
+                "  wire [3:0] p_hold;\n"
+                "  sub_r2c dut(.clk(clk), .rst(rst), .o(o), .dead_out(dead_w));\n"
+                "  reg f_pv = 1'b0;\n"
+                "  always @(posedge clk) f_pv <= 1'b1;\n"
+                "  always @(*) if (!f_pv) assume (rst);\n"
+                "  always @(posedge clk) if (f_pv) assume (!rst);\n"
+                "  assign p_hold = (p_q >= 4'd4) ? 4'd1 : 4'd0;\n"
+                "  always @(posedge clk) if (f_pv && !rst) a_lt6: assert (p_q < 4'd6);\n"
+                "  always @(posedge clk) c_o: cover (o || (p_hold != 4'd0));\n"
+                "endmodule\n",
+                encoding="utf-8",
+            )
+            # Clear dedup cache so first run emits full generated_sby
+            server._SEEN_SBY_SHAS.clear()
+            r1 = fv_run_sby(
+                files=[str(sv_clean)], top="fv_r2c", mode="bmc", depth=12, engine="smtbmc boolector",
+                probes={"p_q": "dut.c"}, strict_probes=True, keep_traces=True,
+            )
+            self.assertEqual(r1["status"], "FAIL", r1)
+            self.assertIsInstance(r1["cex_step"], int)
+            self.assertGreaterEqual(r1["cex_step"], 6)
+            self.assertTrue(r1["log_file"] and Path(r1["log_file"]).exists())
+            self.assertIn("vcd off", r1["generated_sby"])
+            self.assertTrue(r1.get("generated_sby_sha"))
+            self.assertEqual(len(r1["trace_files"]), 1)
+            vcd_head = Path(r1["trace_files"][0]).read_text(encoding="utf-8", errors="replace")[:300]
+            self.assertIn("$version Yosys", vcd_head)
+
+            # Second identical run deduplicates generated_sby
+            r2 = fv_run_sby(
+                files=[str(sv_clean)], top="fv_r2c", mode="bmc", depth=12, engine="smtbmc boolector",
+                probes={"p_q": "dut.c"}, strict_probes=True, keep_traces=True,
+            )
+            self.assertEqual(r2["generated_sby_sha"], r1["generated_sby_sha"])
+            self.assertIn("unchanged", r2["generated_sby"])
+            self.assertLess(len(r2["generated_sby"]), 120)
+
+            # Background job status omits generated_sby by default, includes it when include_sby=True
+            job = fv_run_sby(
+                files=[str(sv_clean)], top="fv_r2c", mode="bmc", depth=12, engine="smtbmc boolector",
+                probes={"p_q": "dut.c"}, keep_traces=False, background=True,
+            )
+            st_default = fv_job_status(job["job_id"], wait_sec=30)
+            self.assertEqual(st_default["state"], "DONE")
+            self.assertNotIn("generated_sby", st_default["result"])
+            st_with_sby = fv_job_status(job["job_id"], include_sby=True)
+            self.assertIn("generated_sby", st_with_sby["result"])
+
+            # CEX table: unchanged_rows_omitted explained in sampling, and common prefix stripped
+            cex = fv_inspect_cex(
+                vcd_path=r1["trace_files"][0], signals=["p_hold", "f_pv"], changes_only=True,
+            )
+            self.assertGreater(cex["unchanged_rows_omitted"], 0, cex)
+            self.assertIn("unchanged step(s) omitted", cex["sampling"])
+            self.assertEqual(cex.get("common_prefix_stripped"), "fv_r2c")
+            self.assertEqual(cex["table_markdown"].splitlines()[0], "| step | p_hold | f_pv |")
+
+            # 2. ABC log condensing: merge per-bit $anyseq, drop known aiw2yw traceback, dedup warnings
+            noisy_lines = (
+                [f"SBY 0:00:01 [t] base: Warning: asynchronous load value missing on cell c{i % 2}" for i in range(6)]
+                + [f"SBY 0:00:02 [t] engine_0: aig: Warning: Treating undriven bit top.\\f_in [{b}] like $anyseq" for b in range(32)]
+                + [
+                    "SBY 0:00:03 [t] engine_0: Traceback (most recent call last):",
+                    '  File "/opt/yosys/bin/sby_core.py", line 100, in run',
+                    "    aiw2yw(src, dst)",
+                    "AssertionError: bad witness",
+                    "SBY 0:00:04 [t] DONE (FAIL, rc=1)",
+                ]
+            )
+            condensed = sby_engine.condense_sby_log(
+                "\n".join(noisy_lines), max_lines=30, failed=True, suppress_known_aiw2yw=True,
+            )
+            self.assertEqual(condensed.count("Treating undriven bit"), 1)
+            self.assertNotIn("f_in [17]", condensed)
+            self.assertNotIn("Traceback (most recent call last)", condensed)
+            self.assertIn("aiw2yw traceback omitted", condensed)
+            self.assertEqual(condensed.count("asynchronous load value missing on cell c0"), 1)
+
+            # 3. Structured MCP error instead of uncaught exception on invalid args
+            mcp_fn = server.mcp._tool_manager._tools["fv_run_sby"].fn
+            err_res = asyncio.run(
+                mcp_fn(files=[str(sv_clean)], top="fv_r2c", mode="invalid_mode")
+            )
+            self.assertIsInstance(err_res, dict)
+            self.assertFalse(err_res["ok"])
+            self.assertEqual(err_res["status"], "ERROR")
+            self.assertIn("invalid_mode", err_res["error"])
+        finally:
+            cleanup_all_retained()
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -60,6 +60,12 @@ def _cancellable_tool(fn: Any) -> Any:
         except anyio.get_cancelled_exc_class():
             control.cancel()
             raise
+        except Exception as exc:
+            return {
+                "ok": False,
+                "status": "ERROR",
+                "error": f"{type(exc).__name__}: {exc}",
+            }
         finally:
             CURRENT_CONTROL.reset(token)
 
@@ -202,6 +208,7 @@ def fv_run_sby(
     keep_traces: bool = True,
     skip: Optional[int] = None,
     extra_options: Optional[list[str]] = None,
+    strict_probes: bool = False,
     log_lines: int = 30,
     background: bool = False,
 ) -> dict[str, Any]:
@@ -212,8 +219,9 @@ def fv_run_sby(
     target='local' runs with the local OSS CAD Suite; target='testhost' offloads over SSH and cleans remote temp dirs.
 
     Long runs: MCP clients abort a call that stays silent for about 30 minutes. For anything that
-    may exceed ~20 minutes pass background=True: the call returns a `job_id` immediately; poll it
-    with fv_job_status (which reports the BMC step reached so far) and stop it with fv_job_cancel.
+    may exceed ~20 minutes pass background=True (supported for both target='local' and
+    target='testhost'): the call returns a `job_id` immediately; poll it with fv_job_status
+    (which reports the BMC step reached so far) and stop it with fv_job_cancel.
     The server executes simultaneous calls in parallel, but a client may send the calls of one
     message one at a time; background jobs (up to max_local_workers) overlap regardless.
     Cancelling a blocking call from the client kills its solver processes.
@@ -221,13 +229,17 @@ def fv_run_sby(
     Reading the result: `status` is what the engines found. A task declared with `expect fail`
     (a reachability check) ends with status="FAIL" when it SUCCEEDS; `expectation_met` and
     `status_note` say whether the outcome is the one the task asked for. TIMEOUT / UNKNOWN /
-    CANCELLED are not passes.
+    CANCELLED are not passes. `cex_step` reports the failing BMC step / ABC frame whenever a
+    counterexample is found.
 
     skip=N (bmc/cover) skips assertion checks for the first N steps; extra_options adds raw lines
-    to the generated [options] section. keep_traces=False also disables VCD writing (`vcd off`).
-    log_tail is condensed to log_lines lines; non-PASS runs save the full log to `log_file`.
+    to the generated [options] section. For single-clock declarative smtbmc runs with
+    keep_traces=True, SBY writes `.yw` (`vcd off`) and `yosys sim` replays `.vcd` quickly;
+    keep_traces=False skips VCDs completely. log_tail is condensed to log_lines lines; any
+    non-PASS run with keep_traces=True saves the full log to `log_file`.
     Probe wires named in probes/post_mem_probes are kept automatically (no `(* keep *)` needed);
-    undriven wires that are NOT bound are reported in `warnings`.
+    unbound top-level harness wires are reported separately from internal DUT undriven wires
+    (pass strict_probes=True to fail the run if any top-level wire is unbound).
     """
     kwargs: dict[str, Any] = dict(
         sby_file=sby_file,
@@ -255,6 +267,7 @@ def fv_run_sby(
         keep_traces=keep_traces,
         skip=skip,
         extra_options=extra_options,
+        strict_probes=strict_probes,
         log_lines=log_lines,
         config=DEFAULT_CONFIG,
     )
@@ -265,12 +278,15 @@ def fv_run_sby(
     def _run(control: Optional[RunControl] = None) -> dict[str, Any]:
         res = run_sby(**kwargs, control=control)
         res.update(DEFAULT_REGISTRY.record("fv_run_sby", result=res, input_files=in_files, config=DEFAULT_CONFIG))
-        return res
+        return _compact_repeated_sby(res)
 
     if background:
-        if target != "local":
-            raise ValueError("background=True is only supported for target='local'.")
-        return _start_job("fv_run_sby", _run, summary=f"{mode} depth={depth} top={top or sby_file}")
+        if sby_file and target == "testhost":
+            raise ValueError(
+                "For remote 'testhost' execution, pass structured files+top so the minimal bundle can be shipped cleanly."
+            )
+        tgt_tag = f" target={target}" if target != "local" else ""
+        return _start_job("fv_run_sby", _run, summary=f"{mode} depth={depth} top={top or sby_file}{tgt_tag}")
 
     res = _run(CURRENT_CONTROL.get())
     if timeout_sec > _CLIENT_SILENCE_LIMIT_SEC - 300:
@@ -287,11 +303,25 @@ def fv_run_sby(
 _CLIENT_SILENCE_LIMIT_SEC = 1800
 _JOBS_LOCK = threading.Lock()
 _JOBS: dict[str, dict[str, Any]] = {}
+_SEEN_SBY_SHAS: set[str] = set()
 _JOB_SEQ = 0
 _JOB_POOL = concurrent.futures.ThreadPoolExecutor(
     max_workers=max(1, int(DEFAULT_CONFIG.max_local_workers)), thread_name_prefix="fpv_job"
 )
 _MAX_FINISHED_JOBS = 32
+
+
+def _compact_repeated_sby(res: dict[str, Any]) -> dict[str, Any]:
+    """Avoid repeating the same 2+ KB generated .sby script across consecutive calls."""
+    sha = res.get("generated_sby_sha")
+    if not sha or "generated_sby" not in res:
+        return res
+    with _JOBS_LOCK:
+        already_seen = sha in _SEEN_SBY_SHAS
+        _SEEN_SBY_SHAS.add(sha)
+    if already_seen:
+        res["generated_sby"] = f"(unchanged; sha={sha}, identical to an earlier run in this session)"
+    return res
 
 
 def _start_job(tool: str, fn: Any, *, summary: str) -> dict[str, Any]:
@@ -322,17 +352,24 @@ def _start_job(tool: str, fn: Any, *, summary: str) -> dict[str, Any]:
 
 
 def _job_progress(control: RunControl) -> dict[str, Any]:
-    """Read SBY's own live logfile from the job's working directory."""
+    """Read SBY's own live logfile (local) or streamed SSH stdout (remote) for progress."""
+    text = ""
     wd = control.workdir
-    if wd is None or not wd.exists():
-        return {"progress": "not started yet (queued or staging files)"}
-    logs = sorted(wd.rglob("logfile.txt"), key=lambda p: p.stat().st_mtime if p.exists() else 0)
-    if not logs:
+    if wd is not None and wd.exists():
+        logs = sorted(wd.rglob("logfile.txt"), key=lambda p: p.stat().st_mtime if p.exists() else 0)
+        if logs:
+            try:
+                text = logs[-1].read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return {"progress": "log temporarily unreadable"}
+    if not text:
+        text = control.live_output()
+    if not text:
+        if control.remote_host:
+            return {"progress": f"running on remote host '{control.remote_host}' (staging/elaborating)"}
+        if wd is None or not wd.exists():
+            return {"progress": "not started yet (queued or staging files)"}
         return {"progress": "elaborating (no SBY log yet)"}
-    try:
-        text = logs[-1].read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return {"progress": "log temporarily unreadable"}
     parsed = _parse_sby_output(text)
     return {
         "max_bmc_step": parsed["max_bmc_step"],
@@ -345,11 +382,16 @@ def _job_progress(control: RunControl) -> dict[str, Any]:
 
 
 @mcp.tool()
-def fv_job_status(job_id: Optional[str] = None, wait_sec: int = 0) -> dict[str, Any]:
+def fv_job_status(
+    job_id: Optional[str] = None,
+    wait_sec: int = 0,
+    include_sby: bool = False,
+) -> dict[str, Any]:
     """
     Poll a background job started with fv_run_sby(background=True).
     While running it returns state='RUNNING' with the deepest BMC step / PDR frame reached so far;
-    once finished it returns state='DONE' plus the complete fv_run_sby result under `result`.
+    once finished it returns state='DONE' plus the complete fv_run_sby result under `result`
+    (`generated_sby` is omitted by default to save tokens; pass include_sby=True to include it).
     wait_sec (max 900) blocks up to that long for completion, so one call can replace many polls.
     Omit job_id to list all jobs of this server session.
     """
@@ -391,7 +433,10 @@ def fv_job_status(job_id: Optional[str] = None, wait_sec: int = 0) -> dict[str, 
     exc = fut.exception()
     if exc is not None:
         return {"job_id": job_id, "state": "DONE", "ok": False, "error": f"{type(exc).__name__}: {exc}"}
-    return {"job_id": job_id, "state": "DONE", "summary": rec["summary"], "result": fut.result()}
+    res = dict(fut.result())
+    if not include_sby and "generated_sby" in res:
+        res.pop("generated_sby", None)
+    return {"job_id": job_id, "state": "DONE", "summary": rec["summary"], "result": res}
 
 
 @mcp.tool()
