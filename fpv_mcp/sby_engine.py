@@ -560,7 +560,7 @@ def run_sby(
     keep_traces: bool = True,
     skip: Optional[int] = None,
     extra_options: Optional[Sequence[str]] = None,
-    strict_probes: bool = False,
+    strict_probes: bool = True,
     log_lines: int = 30,
     control: Optional[RunControl] = None,
     config: FPVConfig = DEFAULT_CONFIG,
@@ -739,18 +739,21 @@ def run_sby(
 
         strict_probe_error: Optional[str] = None
         if top_unbound:
-            warnings.append(
-                f"Top-level harness wire(s) {top_unbound} have no driver and are not bound by "
-                "`probes` / `post_mem_probes`. Formal treats them as FREE inputs that may change every cycle, "
-                "which can produce false failures or vacuous passes. Bind every declared probe wire."
-            )
             if strict_probes and parsed["status"] not in ("TIMEOUT", "CANCELLED"):
                 parsed["status"] = "ERROR"
                 expectation_met = False
                 strict_probe_error = (
-                    f"strict_probes=True: failing run because top-level probe wire(s) {top_unbound} are unbound."
+                    f"Top-level harness wire(s) {top_unbound} have no driver and are not bound by "
+                    "`probes` / `post_mem_probes` (strict_probes=True). Bind them in `probes`, declare "
+                    "intentional free inputs as top-level `input` ports (or `$anyseq`), or pass `strict_probes=False`."
                 )
                 warnings.append(strict_probe_error)
+            else:
+                warnings.append(
+                    f"Top-level harness wire(s) {top_unbound} have no driver and are not bound by "
+                    "`probes` / `post_mem_probes`. Formal treats them as FREE inputs that may change every cycle, "
+                    "which can produce false failures or vacuous passes. Bind every declared probe wire."
+                )
         if dut_undriven:
             warnings.append(
                 f"Internal DUT undriven wire(s)/output(s) reported by Yosys (not top-level harness probes): "

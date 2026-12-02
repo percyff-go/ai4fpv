@@ -21,10 +21,10 @@ description: >
 
 ## Rules That Prevent Wrong Conclusions
 
-1. **Cover before BMC.** A BMC `PASS` means nothing until `mode="cover"` shows the scenarios are reachable, and the BMC depth must exceed the deepest cover step (`depth > max_cover_step`; pass `required_min_depth=max_cover_step` so the tool checks it). An unreached cover means an over-constraining `assume` or dead logic: fix that first.
+1. **Cover before BMC.** A BMC `PASS` means nothing until `mode="cover"` shows the scenarios are reachable, and the BMC depth must exceed the deepest cover step (`depth > max_cover_step`; the tool warns automatically when a BMC `PASS` has no prior cover `PASS` on the same files or falls short of the same configuration's `max_cover_step`, and you can also pass `required_min_depth=max_cover_step` explicitly). An unreached cover means an over-constraining `assume` or dead logic: fix that first.
 2. **Never `assume` your way out.** Every `assume` must be a real guarantee of the environment. Anything else you need to be true about the design (helper invariants for induction included) is an `assert`, so it gets proved.
 3. **An induction counterexample is not a bug by default.** `trace_induct.vcd` starts from an arbitrary state. Find what is unreachable about step 0 and assert that invariant.
-4. **Observe internals with `probes` / `post_mem_probes` / `cutpoints`, never by editing the RTL.** Every probe wire declared in the harness must be bound in every run: an unbound one is a free input that changes each cycle. Treat the "Undriven wire(s) ... not bound" warning as an error.
+4. **Observe internals with `probes` / `post_mem_probes` / `cutpoints`, never by editing the RTL.** Unbound top-level harness wires fail the run by default (`strict_probes=True`); declare intentional free inputs as `input` ports or `$anyseq`.
 5. **Read the whole result, not just `status`.**
    - `TIMEOUT`, `UNKNOWN`, `UNDECIDED`, `CANCELLED`, `NOT_PROVED` and a per-property run with `all_proved=False` are not passes.
    - A task declared `expect fail` (reachability) ends with `status="FAIL"` when it succeeds: read `expectation_met`.

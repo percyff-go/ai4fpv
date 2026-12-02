@@ -138,7 +138,7 @@ And pass `probes={"p_dut_state": "u_dut.state_q"}` to `fv_run_sby` or `fv_prove_
 For signals inside flattened memories/arrays, use `post_mem_probes` so the binding runs after `memory_map`.
 
 Rules for probe wires:
-- **Every declared probe wire must be bound in every run.** An unbound probe is an undriven wire, and formal treats it as a free input that can change every cycle — an assertion reading it can fail falsely or pass vacuously. `fv_run_sby` lists such wires in `warnings` ("Undriven wire(s) ... not bound"); treat that warning as an error.
+- **Every declared probe wire must be bound in every run.** An unbound probe is an undriven wire, and formal treats it as a free input that can change every cycle — an assertion reading it can fail falsely or pass vacuously. `fv_run_sby` fails the run by default (`strict_probes=True`) whenever a top-level harness wire is unbound; declare intentional free inputs as `input` ports or `$anyseq` (or pass `strict_probes=False` if needed).
 - No `(* keep *)` is needed: the tool marks the wires named in `probes` / `post_mem_probes` as `keep` before `prep`, so a probe that no assertion reads yet is not optimised away.
 - The right-hand side is a whole flattened signal name (`u_dut.state_q`). A bit or part select (`u_dut.cnt[3]`) is not supported there — bind the whole vector and select the bit in the harness.
 - If the internal signal itself was optimised away (nothing in the cone of the checked properties uses it), the bind fails with "Failed to parse set rhs expression"; probe a signal that is actually used.

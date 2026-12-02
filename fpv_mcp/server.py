@@ -208,7 +208,7 @@ def fv_run_sby(
     keep_traces: bool = True,
     skip: Optional[int] = None,
     extra_options: Optional[list[str]] = None,
-    strict_probes: bool = False,
+    strict_probes: bool = True,
     log_lines: int = 30,
     background: bool = False,
 ) -> dict[str, Any]:
@@ -238,8 +238,9 @@ def fv_run_sby(
     keep_traces=False skips VCDs completely. log_tail is condensed to log_lines lines; any
     non-PASS run with keep_traces=True saves the full log to `log_file`.
     Probe wires named in probes/post_mem_probes are kept automatically (no `(* keep *)` needed);
-    unbound top-level harness wires are reported separately from internal DUT undriven wires
-    (pass strict_probes=True to fail the run if any top-level wire is unbound).
+    unbound top-level harness wires fail the run by default (strict_probes=True) and are reported
+    separately from internal DUT undriven wires. Declare intentional free inputs as `input` ports
+    or `$anyseq`, or pass strict_probes=False.
     """
     kwargs: dict[str, Any] = dict(
         sby_file=sby_file,
@@ -275,9 +276,59 @@ def fv_run_sby(
     if sby_file:
         in_files.append(sby_file)
 
+    run_meta = {
+        "top": top,
+        "params": dict(params) if params else {},
+        "defines": list(defines) if defines else [],
+        "task": task,
+    }
+
     def _run(control: Optional[RunControl] = None) -> dict[str, Any]:
         res = run_sby(**kwargs, control=control)
-        res.update(DEFAULT_REGISTRY.record("fv_run_sby", result=res, input_files=in_files, config=DEFAULT_CONFIG))
+        rec_info = DEFAULT_REGISTRY.record(
+            "fv_run_sby",
+            result=res,
+            input_files=in_files,
+            metadata=run_meta,
+            config=DEFAULT_CONFIG,
+        )
+        res.update(rec_info)
+        # Warn if a BMC PASS had no prior cover PASS on these inputs in this session,
+        # or if a same-config cover PASS had max_cover_step >= BMC depth.
+        if (
+            res.get("mode") == "bmc"
+            and res.get("status") == "PASS"
+            and res.get("expected_status") == "pass"
+            and rec_info.get("input_digest")
+        ):
+            cov = DEFAULT_REGISTRY.prior_cover_summary(
+                rec_info["input_digest"],
+                top=top,
+                params=params,
+                defines=defines,
+            )
+            cov_warn: Optional[str] = None
+            if not cov["any_cover_pass"]:
+                cov_warn = (
+                    "No prior `mode='cover'` PASS was recorded for these input files in this session; "
+                    "BMC PASS can be vacuous if assumptions over-constrain the harness. "
+                    "Run `mode='cover'` to confirm scenarios are reachable."
+                )
+            elif (
+                required_min_depth is None
+                and cov["same_config_max_cover_step"] is not None
+                and res.get("depth") is not None
+                and int(res["depth"]) <= int(cov["same_config_max_cover_step"])
+            ):
+                mcs = int(cov["same_config_max_cover_step"])
+                cov_warn = (
+                    f"BMC depth ({res['depth']}, max checked step {int(res['depth']) - 1}) does not exceed "
+                    f"the max_cover_step ({mcs}) recorded for this configuration in this session; "
+                    f"assertions may pass vacuously before cover fires. Use depth >= {mcs + 1}."
+                )
+            if cov_warn:
+                res.setdefault("warnings", []).append(cov_warn)
+                DEFAULT_REGISTRY.append_warning(rec_info["run_id"], cov_warn)
         return _compact_repeated_sby(res)
 
     if background:

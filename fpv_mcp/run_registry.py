@@ -75,6 +75,25 @@ def hash_input_files(files: Sequence[str | Path]) -> dict[str, str]:
     return {names[e["path"]]: e["sha"] for e in entries}
 
 
+def compute_input_digest(entries: Sequence[dict[str, str]]) -> Optional[str]:
+    """Single 16-hex-char digest summarizing all hashed input files (path + file sha)."""
+    if not entries:
+        return None
+    h = hashlib.sha256()
+    for e in sorted(entries, key=lambda x: os.path.normcase(x["path"])):
+        h.update(os.path.normcase(e["path"]).encode("utf-8"))
+        h.update(b"\0")
+        h.update(e["sha"].encode("ascii"))
+        h.update(b"\n")
+    return h.hexdigest()[:16]
+
+
+def _norm_config(params: Optional[dict[str, Any]], defines: Optional[Sequence[str]]) -> tuple[tuple[tuple[str, str], ...], tuple[str, ...]]:
+    norm_params = tuple(sorted((str(k), str(v)) for k, v in (params or {}).items()))
+    norm_defines = tuple(sorted({str(d).strip() for d in (defines or ()) if str(d).strip()}))
+    return norm_params, norm_defines
+
+
 def _sby_status_label(res: dict[str, Any]) -> str:
     """Report label for an SBY run: the engine status, qualified when the task declared `expect`."""
     status = str(res.get("status", "UNKNOWN"))
@@ -108,6 +127,7 @@ class RunRegistry:
             run_id = f"run_{self._seq:04d}_{short_tool}"
             entries = hash_input_paths(input_files)
             names = display_names([e["path"] for e in entries])
+            digest = compute_input_digest(entries)
             rec = {
                 "run_id": run_id,
                 "tool": tool,
@@ -115,14 +135,53 @@ class RunRegistry:
                 "oss_cad_dir": str(config.oss_cad_dir) if config.oss_cad_dir else None,
                 "input_files": entries,
                 "input_hashes": {names[e["path"]]: e["sha"] for e in entries},
+                "input_digest": digest,
                 "metadata": copy.deepcopy(metadata or {}),
                 "result": copy.deepcopy(result),
             }
             self._records[run_id] = rec
             return {
                 "run_id": run_id,
-                "input_hashes": rec["input_hashes"],
+                "input_digest": digest,
+                "input_file_count": len(entries),
             }
+
+    def append_warning(self, run_id: str, warning: str) -> None:
+        with self._lock:
+            rec = self._records.get(run_id)
+            if rec is not None:
+                rec["result"].setdefault("warnings", []).append(warning)
+
+    def prior_cover_summary(
+        self,
+        input_digest: Optional[str],
+        *,
+        top: Optional[str] = None,
+        params: Optional[dict[str, Any]] = None,
+        defines: Optional[Sequence[str]] = None,
+    ) -> dict[str, Any]:
+        """Check whether this session already recorded a `mode='cover'` PASS on the same inputs."""
+        if not input_digest:
+            return {"any_cover_pass": False, "same_config_max_cover_step": None}
+        want_cfg = _norm_config(params, defines)
+        any_pass = False
+        same_cfg_max: Optional[int] = None
+        with self._lock:
+            for rec in self._records.values():
+                if rec.get("tool") != "fv_run_sby" or rec.get("input_digest") != input_digest:
+                    continue
+                res = rec.get("result") or {}
+                if res.get("mode") != "cover" or res.get("status") != "PASS":
+                    continue
+                meta = rec.get("metadata") or {}
+                if top and meta.get("top") and meta.get("top") != top:
+                    continue
+                any_pass = True
+                rec_cfg = _norm_config(meta.get("params"), meta.get("defines"))
+                if rec_cfg == want_cfg and res.get("max_cover_step") is not None:
+                    step = int(res["max_cover_step"])
+                    same_cfg_max = step if same_cfg_max is None else max(same_cfg_max, step)
+        return {"any_cover_pass": any_pass, "same_config_max_cover_step": same_cfg_max}
 
     def get(self, run_id: str) -> Optional[dict[str, Any]]:
         with self._lock:

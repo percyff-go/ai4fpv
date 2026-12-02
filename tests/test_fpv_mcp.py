@@ -1000,13 +1000,14 @@ class TestAI4FPVLocalE2E(unittest.TestCase):
             probes = {"p_c": "dut.c", "p_unused": "dut.o"}
 
             # --- M6 / M9 / S4: unused probe wire needs no `keep`; doubled-CR files keep real line
-            # numbers; a declared-but-unbound probe (`p_free`) is reported.
+            # numbers; a declared-but-unbound probe (`p_free`) fails by default (strict_probes=True)
+            # and emits a warning when strict_probes=False.
             for fe in ("auto", "yosys_sv"):
                 for nl_name, nl in (("lf", b"\n"), ("crcrlf", b"\r\r\n")):
                     run = fv_run_sby(
                         files=[str(dut), harness(f"fv_{nl_name}.sv", nl)],
                         top="fv_cnt", mode="bmc", depth=14, engine="smtbmc boolector",
-                        frontend=fe, probes=probes,
+                        frontend=fe, probes=probes, strict_probes=False,
                     )
                     self.assertEqual(run["status"], "FAIL", f"{fe}/{nl_name}: {run}")
                     srcs = [f.get("src", "") for f in run["failed_assertions"]]
@@ -1037,7 +1038,7 @@ class TestAI4FPVLocalE2E(unittest.TestCase):
             # --- M8: keep_traces=False writes no VCD ---
             quiet = fv_run_sby(
                 files=[str(dut), harness("fv_q.sv", b"\n")], top="fv_cnt", mode="bmc", depth=14,
-                engine="smtbmc boolector", probes=probes, keep_traces=False, skip=2,
+                engine="smtbmc boolector", probes=probes, keep_traces=False, skip=2, strict_probes=False,
             )
             self.assertEqual(quiet["status"], "FAIL")
             self.assertEqual(quiet["trace_files"], [])
@@ -1046,7 +1047,7 @@ class TestAI4FPVLocalE2E(unittest.TestCase):
             # --- M1 / M5: background job reports progress, and cancel kills the process tree ---
             job = fv_run_sby(
                 files=[str(dut), harness("fv_long.sv", b"\n", "5'd16")], top="fv_cnt", mode="bmc", depth=200000,
-                engine="smtbmc boolector", probes=probes, background=True, timeout_sec=600,
+                engine="smtbmc boolector", probes=probes, background=True, timeout_sec=600, strict_probes=False,
             )
             self.assertEqual(job["state"], "RUNNING")
             progress = None
@@ -1739,13 +1740,18 @@ class TestAI4FPVLocalE2E(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # strict_probes=True fails on top-level unbound `p_missing`
+            # strict_probes defaults to True and fails on top-level unbound `p_missing`
             strict_fail = fv_run_sby(
                 files=[str(sv)], top="fv_r2", mode="bmc", depth=8, engine="smtbmc boolector",
-                probes={"p_q": "dut.c"}, strict_probes=True, keep_traces=False,
+                probes={"p_q": "dut.c"}, keep_traces=False,
             )
             self.assertEqual(strict_fail["status"], "ERROR", strict_fail)
             self.assertIn("p_missing", strict_fail["error"])
+            self.assertIn("strict_probes=False", strict_fail["error"])
+            # Compact input_digest returned instead of full per-file input_hashes map
+            self.assertIn("input_digest", strict_fail)
+            self.assertEqual(strict_fail["input_file_count"], 1)
+            self.assertNotIn("input_hashes", strict_fail)
 
             # Without p_missing, DUT internal undriven `dead_out` does NOT trigger strict_probes failure
             sv_clean = tmp / "r2_clean.sv"
@@ -1845,6 +1851,73 @@ class TestAI4FPVLocalE2E(unittest.TestCase):
             self.assertFalse(err_res["ok"])
             self.assertEqual(err_res["status"], "ERROR")
             self.assertIn("invalid_mode", err_res["error"])
+
+            # 4. Cover-before-BMC automatic guard + report still expands per-file input_hashes
+            sv_cov = tmp / "r2_cov.sv"
+            sv_cov.write_text(
+                "module fv_cov #(parameter int LIMIT = 15) (input logic clk, input logic rst);\n"
+                "  logic [3:0] c;\n"
+                "  always_ff @(posedge clk) if (rst) c <= 4'd0; else c <= c + 4'd1;\n"
+                "  reg f_pv = 1'b0;\n"
+                "  always @(posedge clk) f_pv <= 1'b1;\n"
+                "  always @(*) if (!f_pv) assume (rst);\n"
+                "  always @(posedge clk) if (f_pv) assume (!rst);\n"
+                "  always @(posedge clk) if (f_pv && !rst) c_hit5: cover (c == 4'd5);\n"
+                "  always @(posedge clk) if (f_pv && !rst) a_lim: assert (c <= LIMIT[3:0]);\n"
+                "endmodule\n",
+                encoding="utf-8",
+            )
+            bmc_no_cov = fv_run_sby(
+                files=[str(sv_cov)], top="fv_cov", mode="bmc", depth=8, engine="smtbmc boolector",
+                keep_traces=False,
+            )
+            self.assertEqual(bmc_no_cov["status"], "PASS", bmc_no_cov)
+            self.assertTrue(
+                any("No prior `mode='cover'` PASS" in w for w in bmc_no_cov["warnings"]),
+                bmc_no_cov["warnings"],
+            )
+
+            cov_run = fv_run_sby(
+                files=[str(sv_cov)], top="fv_cov", mode="cover", depth=10, engine="smtbmc boolector",
+                keep_traces=False,
+            )
+            self.assertEqual(cov_run["status"], "PASS", cov_run)
+            self.assertGreaterEqual(cov_run["max_cover_step"], 5)
+
+            # Same-config BMC with depth <= max_cover_step warns automatically even without required_min_depth
+            bmc_shallow = fv_run_sby(
+                files=[str(sv_cov)], top="fv_cov", mode="bmc", depth=cov_run["max_cover_step"],
+                engine="smtbmc boolector", keep_traces=False,
+            )
+            self.assertEqual(bmc_shallow["status"], "PASS", bmc_shallow)
+            self.assertTrue(
+                any("does not exceed the max_cover_step" in w for w in bmc_shallow["warnings"]),
+                bmc_shallow["warnings"],
+            )
+
+            # Same-config BMC exceeding max_cover_step has no cover warning
+            bmc_deep = fv_run_sby(
+                files=[str(sv_cov)], top="fv_cov", mode="bmc", depth=cov_run["max_cover_step"] + 2,
+                engine="smtbmc boolector", keep_traces=False,
+            )
+            self.assertEqual(bmc_deep["status"], "PASS", bmc_deep)
+            self.assertEqual(bmc_deep["warnings"], [])
+
+            # Different params after same-file cover PASS does not spam a false warning
+            bmc_alt_param = fv_run_sby(
+                files=[str(sv_cov)], top="fv_cov", mode="bmc", depth=cov_run["max_cover_step"],
+                params={"LIMIT": 14}, engine="smtbmc boolector", keep_traces=False,
+            )
+            self.assertEqual(bmc_alt_param["status"], "PASS", bmc_alt_param)
+            self.assertEqual(bmc_alt_param["warnings"], [])
+
+            # Report still expands full per-file input_hashes from the in-memory registry
+            rep = fv_generate_report(
+                module_name="fv_cov", run_ids=[cov_run["run_id"], bmc_deep["run_id"]],
+                frontend="slang", proof_type="BMC", bridging_status="None",
+                parameters_used={}, production_extrapolation="n/a", assumptions=[],
+            )
+            self.assertIn("r2_cov.sv", rep["input_hashes"])
         finally:
             cleanup_all_retained()
             shutil.rmtree(tmp, ignore_errors=True)
