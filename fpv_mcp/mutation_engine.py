@@ -446,6 +446,7 @@ def check_mutation_coverage(
             return {
                 "ok": False,
                 "verdict": "NO_ACTIVE_ASSERTIONS",
+                "engine": "abc bmc3",
                 "frontend": resolved_fe,
                 "target_module": target_module,
                 "bmc_depth": bmc_depth,
@@ -461,6 +462,7 @@ def check_mutation_coverage(
                 "ok": False,
                 "verdict": "BASELINE_FAILED",
                 "baseline_status": base_verdict,
+                "engine": "abc bmc3",
                 "frontend": resolved_fe,
                 "target_module": target_module,
                 "bmc_depth": bmc_depth,
@@ -515,6 +517,7 @@ def check_mutation_coverage(
             "baseline_active_assertions": base_asserts,
             "baseline_assertions_trivial": base_trivial,
             "warnings": warnings,
+            "engine": "abc bmc3",
             "frontend": resolved_fe,
             "target_module": target_module,
             "bmc_depth": bmc_depth,

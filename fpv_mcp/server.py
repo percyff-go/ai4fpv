@@ -422,7 +422,7 @@ def _job_progress(control: RunControl) -> dict[str, Any]:
             return {"progress": "not started yet (queued or staging files)"}
         return {"progress": "elaborating (no SBY log yet)"}
     parsed = _parse_sby_output(text)
-    return {
+    out: dict[str, Any] = {
         "max_bmc_step": parsed["max_bmc_step"],
         "max_pdr_frame": parsed["max_pdr_frame"],
         "max_induct_step": parsed["max_induct_step"],
@@ -430,6 +430,9 @@ def _job_progress(control: RunControl) -> dict[str, Any]:
         "failed_assertions": parsed["failed_assertions"],
         "log_tail": condense_sby_log(text, 6),
     }
+    if parsed["in_progress_bmc_step"] is not None:
+        out["in_progress_bmc_step"] = parsed["in_progress_bmc_step"]
+    return out
 
 
 @mcp.tool()
@@ -504,15 +507,23 @@ def fv_job_cancel(job_id: str) -> dict[str, Any]:
         return {"ok": True, "job_id": job_id, "state": "DONE", "note": "Job had already finished."}
     progress = _job_progress(rec["control"])
     rec["control"].cancel()
+    final_res: Optional[dict[str, Any]] = None
     try:
-        rec["future"].result(timeout=30)
+        final_res = rec["future"].result(timeout=30)
     except Exception:
         pass
+    prog_out = {k: v for k, v in progress.items() if k != "log_tail"}
+    if isinstance(final_res, dict):
+        # After process termination stdout buffers flush, so final_res may have deeper progress
+        # (especially for abc bmc3) than the pre-cancel logfile snapshot.
+        for key in ("max_bmc_step", "in_progress_bmc_step", "max_pdr_frame", "max_induct_step"):
+            if final_res.get(key) is not None:
+                prog_out[key] = final_res[key]
     return {
         "ok": True,
         "job_id": job_id,
         "state": "DONE" if rec["future"].done() else "CANCELLING",
-        "progress_at_cancel": {k: v for k, v in progress.items() if k != "log_tail"},
+        "progress_at_cancel": prog_out,
     }
 
 
@@ -871,7 +882,7 @@ def fv_check_mutation(
     seed: int = 1,
     mode: str = "bmc",
     depth: int = 20,
-    engine: str = "smtbmc bitwuzla",
+    engine: Optional[str] = None,
     frontend: str = "auto",
     defines: Optional[list[str]] = None,
     include_dirs: Optional[list[str]] = None,
@@ -887,19 +898,23 @@ def fv_check_mutation(
     """
     Mutation quality gate to expose vacuous or overly weak formal properties.
       - strategy='targeted': inject explicit mutations (`mutations` list) and assert every one FAILs.
+        Runs via SBY with `engine` (default 'smtbmc bitwuzla'), `mode`, `async2sync`, and `multiclock`.
       - strategy='random': sample `num_mutations` Yosys mutations on `target_module` and report detection rate
-        plus source lines of escaped mutants.
+        plus source lines of escaped mutants. Always runs single-clock AIGER BMC via `abc bmc3`
+        (the result reports `"engine": "abc bmc3"`; explicit other `engine`/`mode` values emit a warning,
+        and `multiclock=True` is rejected — use `strategy='targeted'` for multiclock models).
     """
     if strategy == "targeted":
         if not mutations:
             raise ValueError("strategy='targeted' requires a non-empty `mutations` list.")
+        eff_engine = engine or "smtbmc bitwuzla"
         res = check_targeted_mutations(
             files=files,
             top=top,
             mutations=mutations,
             mode=mode,
             depth=depth,
-            engine=engine,
+            engine=eff_engine,
             frontend=frontend,
             defines=defines,
             include_dirs=include_dirs,
@@ -913,6 +928,7 @@ def fv_check_mutation(
             timeout_sec=timeout_sec,
             config=DEFAULT_CONFIG,
         )
+        res.setdefault("engine", eff_engine)
         res.update(
             DEFAULT_REGISTRY.record(
                 "fv_check_mutation",
@@ -925,6 +941,11 @@ def fv_check_mutation(
     if strategy == "random":
         if not target_module:
             raise ValueError("strategy='random' requires `target_module`.")
+        if multiclock:
+            raise ValueError(
+                "strategy='random' runs single-clock AIGER BMC (`abc bmc3`) and does not support multiclock=True; "
+                "use strategy='targeted' for multiclock models."
+            )
         res = check_mutation_coverage(
             files=files,
             top=top,
@@ -943,6 +964,14 @@ def fv_check_mutation(
             per_mutant_timeout_sec=min(timeout_sec, 60),
             config=DEFAULT_CONFIG,
         )
+        if engine is not None and engine.strip().lower() != "abc bmc3":
+            res.setdefault("warnings", []).append(
+                f"strategy='random' always uses 'abc bmc3' on an AIGER model; requested engine='{engine}' was ignored."
+            )
+        if mode != "bmc":
+            res.setdefault("warnings", []).append(
+                f"strategy='random' only supports mode='bmc'; requested mode='{mode}' was ignored."
+            )
         res.update(
             DEFAULT_REGISTRY.record(
                 "fv_check_mutation",

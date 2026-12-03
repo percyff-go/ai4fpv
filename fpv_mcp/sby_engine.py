@@ -155,7 +155,26 @@ def _stage_files_unique(
     return hdl_local, aux_local, file_map
 
 
-def _parse_sby_output(output: str) -> dict[str, Any]:
+def _collect_summary_text(root: Optional[Path]) -> str:
+    """Read SBY's untruncated PASS/FAIL/UNKNOWN/ERROR/TIMEOUT summary files under `root`."""
+    if root is None or not root.exists():
+        return ""
+    chunks: list[str] = []
+    for name in ("PASS", "FAIL", "UNKNOWN", "TIMEOUT", "ERROR"):
+        for p in sorted(root.rglob(name)):
+            if p.is_file() and p.stat().st_size <= 5 * 1024 * 1024:
+                try:
+                    chunks.append(p.read_text(encoding="utf-8", errors="replace"))
+                except OSError:
+                    pass
+    return "\n".join(chunks)
+
+
+def _norm_cover_key(name: str) -> str:
+    return name.replace(".\\", ".").lstrip("\\")
+
+
+def _parse_sby_output(output: str, *, summary_text: str = "") -> dict[str, Any]:
     """Parse structured verdict, depth/frame progress, covers, and failed assertions from SBY output."""
     status = "ERROR"
     m_done = re.findall(r"DONE \((PASS|FAIL|ERROR|UNKNOWN|TIMEOUT)", output)
@@ -166,23 +185,77 @@ def _parse_sby_output(output: str) -> dict[str, Any]:
     m_rc = re.findall(r"DONE \((?:PASS|FAIL|ERROR|UNKNOWN|TIMEOUT), rc=(\d+)\)", output)
     sby_rc = int(m_rc[-1]) if m_rc else None
 
-    # Track deepest BMC step or PDR frame reached
-    bmc_steps = [int(x) for x in re.findall(r"Checking assertions in step (\d+)", output)]
-    bmc_steps += [int(x) for x in re.findall(r"engine_\d+:\s+(\d+)\s+\+\s*:", output)]
-    pdr_frames = [int(x) for x in re.findall(r"engine_\d+:\s+(\d+)\s+:\s+\d+", output)]
+    # Track deepest COMPLETED BMC step or PDR frame.
+    # For yosys-smtbmc, `Checking assertions in step N..` is logged BEFORE solving step N.
+    # Track per-engine-stream pending step via a line state machine so interleaved prove streams
+    # (engine_0.basecase vs engine_0.induction) never misattribute each other's Status lines:
+    # a pending step is promoted to completed only when the SAME stream moves on to the next
+    # step (`Checking assumptions/assertions`) or reports `Status: passed/failed`, `BMC failed!`,
+    # or `Assert failed` (or the whole run ends in `DONE (PASS`).
+    completed_smt_steps: list[int] = []
+    pending_smt_by_stream: dict[str, int] = {}
+    for raw_ln in output.splitlines():
+        m_eng = re.search(r"\b(engine_\d+(?:\.\w+)?):", raw_ln)
+        stream = m_eng.group(1) if m_eng else ""
+        m_asrt = re.search(r"Checking assertions in step (\d+)", raw_ln)
+        if m_asrt:
+            if stream in pending_smt_by_stream:
+                completed_smt_steps.append(pending_smt_by_stream.pop(stream))
+            pending_smt_by_stream[stream] = int(m_asrt.group(1))
+            continue
+        if stream in pending_smt_by_stream and re.search(
+            r"Checking assumptions in step \d+|Status:\s*(?:passed|failed)|BMC failed!|Assert failed",
+            raw_ln,
+        ):
+            completed_smt_steps.append(pending_smt_by_stream.pop(stream))
+            continue
+        if re.search(r"DONE \(PASS\b", raw_ln) and pending_smt_by_stream:
+            completed_smt_steps.extend(pending_smt_by_stream.values())
+            pending_smt_by_stream.clear()
+    in_progress_bmc_step: Optional[int] = (
+        max(pending_smt_by_stream.values()) if pending_smt_by_stream else None
+    )
+
+    # ABC bmc3 logs `<frame> + : ...` AFTER finishing that frame, so every matched frame is completed.
+    abc_bmc_steps = [int(x) for x in re.findall(r"engine_\d+(?:\.\w+)?:\s+(\d+)\s+\+\s*:", output)]
+    bmc_steps = completed_smt_steps + abc_bmc_steps
+    pdr_frames = [int(x) for x in re.findall(r"engine_\d+(?:\.\w+)?:\s+(\d+)\s+:\s+\d+", output)]
     induct_steps = [int(x) for x in re.findall(r"Trying induction in step (\d+)", output)]
 
+    # Cover parsing:
+    # 1) Prefer SBY's untruncated PASS/FAIL summary file(s) when available (carries full list + src).
+    # 2) Otherwise merge SBY's terminal `summary:` (which truncates after ~5 traces) with the full
+    #    stream of `yosys-smtbmc` runtime `Reached cover statement in step N at <mod>: <name>` lines
+    #    so no cover is dropped and `max_cover_step` is exact even remotely or during live polling.
     covers: list[dict[str, Any]] = []
-    for m in re.finditer(
-        r"Reached cover statement\s+(\S+)\s+at\s+(\S+)\s+in step\s+(\d+)", output
-    ):
-        covers.append({"name": m.group(1), "src": m.group(2), "step": int(m.group(3))})
-    # Also match lowercase variant "reached cover statement ... step N"
+    seen_covers: set[str] = set()
+
+    def _add_cover(name: str, src: str, step: int) -> None:
+        key = _norm_cover_key(name)
+        if key in seen_covers:
+            return
+        seen_covers.add(key)
+        covers.append({"name": name, "src": src, "step": step})
+
+    if summary_text:
+        for m in re.finditer(
+            r"reached cover statement\s+(\S+)\s+at\s+(\S+)\s+step\s+(\d+)", summary_text, re.IGNORECASE
+        ):
+            _add_cover(m.group(1), m.group(2), int(m.group(3)))
+
     if not covers:
         for m in re.finditer(
-            r"reached cover statement\s+(\S+)\s+at\s+(\S+)\s+step\s+(\d+)", output, re.IGNORECASE
+            r"reached cover statement\s+(\S+)\s+at\s+(\S+)\s+step\s+(\d+)", output
         ):
-            covers.append({"name": m.group(1), "src": m.group(2), "step": int(m.group(3))})
+            _add_cover(m.group(1), m.group(2), int(m.group(3)))
+        for m in re.finditer(
+            r"Reached cover statement in step\s+(\d+)\s+at\s+([^:\s]+):\s*(\S+)", output
+        ):
+            _add_cover(f"{m.group(2)}.{m.group(3)}", "", int(m.group(1)))
+        for m in re.finditer(
+            r"Reached cover statement\s+(\S+)\s+at\s+(\S+)\s+in step\s+(\d+)", output
+        ):
+            _add_cover(m.group(1), m.group(2), int(m.group(3)))
 
     failed_asserts: list[dict[str, Any]] = []
     last_bmc_step: Optional[int] = None
@@ -237,6 +310,7 @@ def _parse_sby_output(output: str) -> dict[str, Any]:
         "undriven_wire_details": undriven_details,
         "status": status,
         "max_bmc_step": max(bmc_steps) if bmc_steps else None,
+        "in_progress_bmc_step": in_progress_bmc_step,
         "max_pdr_frame": max(pdr_frames) if pdr_frames else None,
         "max_induct_step": max(induct_steps) if induct_steps else None,
         "induction_failed": induct_failed,
@@ -627,6 +701,7 @@ def run_sby(
                 trace_root = out_dir
             res = run_command(cmd, cwd=workdir, timeout_sec=timeout_sec, config=config, control=control)
             traces = _collect_traces(trace_root)
+            summary_text = _collect_summary_text(trace_root)
         else:
             hdl_local, aux_local, file_map = _stage_files_unique(files or [], aux_files, workdir, stage_notes)
             use_fast_vcd = bool(
@@ -675,6 +750,7 @@ def run_sby(
                 )
                 res = remote_res.run
                 traces = remote_res.fetched_traces
+                summary_text = ""
             else:
                 out_dir = workdir / "sby_out"
                 cmd = [config.tool_path("sby"), "-f", "-d", str(out_dir), str(gen_sby)]
@@ -682,8 +758,9 @@ def run_sby(
                 if use_fast_vcd and not res.timed_out and not (control is not None and control.cancelled):
                     replay_notes.extend(_replay_yw_traces(out_dir, top or "", config=config, control=control))
                 traces = _collect_traces(out_dir)
+                summary_text = _collect_summary_text(out_dir)
 
-        parsed = _parse_sby_output(res.combined_output)
+        parsed = _parse_sby_output(res.combined_output, summary_text=summary_text)
         warnings: list[str] = list(stage_notes) + list(replay_notes)
         abc_aiw2yw_crash = False
         if res.timed_out:
@@ -835,6 +912,8 @@ def run_sby(
             "generated_sby": executed_sby_text,
             "log_tail": log_tail,
         }
+        if parsed["in_progress_bmc_step"] is not None:
+            out["in_progress_bmc_step"] = parsed["in_progress_bmc_step"]
         if strict_probe_error:
             out["error"] = strict_probe_error
         return out

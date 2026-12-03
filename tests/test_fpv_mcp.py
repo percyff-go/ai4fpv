@@ -1922,6 +1922,162 @@ class TestAI4FPVLocalE2E(unittest.TestCase):
             cleanup_all_retained()
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_22_cover_full_evidence_isolation_mut_engine_and_bmc_step(self) -> None:
+        """Regressions from formal-verifier review (#1-#4):
+        1. Full cover list & max_cover_step even when SBY truncates its terminal summary (>5 traces).
+        2. evidence_dir isolates traces per run_id so same-named trace0.vcd files never overwrite.
+        3. fv_check_mutation(strategy='random') reports engine='abc bmc3', warns on ignored engine,
+           and rejects multiclock=True.
+        4. max_bmc_step reports completed steps only, with in_progress_bmc_step for interrupted smtbmc."""
+        from fpv_mcp import sby_engine
+
+        tmp = Path(tempfile.mkdtemp(prefix="ai4fpv_test_r3_"))
+        try:
+            # --- #1: 10 covers across steps 1..10 (exceeds SBY's ~5-trace summary truncation) ---
+            sv_many = tmp / "many_cov.sv"
+            cov_lines = "\n".join(
+                f"  always @(posedge clk) if (f_pv && !rst) c_step_{k}: cover (c == 4'd{k});"
+                for k in range(1, 11)
+            )
+            sv_many.write_text(
+                "module many_cov (input logic clk, input logic rst);\n"
+                "  logic [3:0] c;\n"
+                "  always_ff @(posedge clk) if (rst) c <= 4'd0; else c <= c + 4'd1;\n"
+                "  reg f_pv = 1'b0;\n"
+                "  always @(posedge clk) f_pv <= 1'b1;\n"
+                "  always @(*) if (!f_pv) assume (rst);\n"
+                "  always @(posedge clk) if (f_pv) assume (!rst);\n"
+                f"{cov_lines}\n"
+                "  always @(posedge clk) if (f_pv && !rst) a_ok: assert (c <= 4'd15);\n"
+                "endmodule\n",
+                encoding="utf-8",
+            )
+            c1 = fv_run_sby(
+                files=[str(sv_many)], top="many_cov", mode="cover", depth=15,
+                engine="smtbmc boolector", keep_traces=True,
+            )
+            self.assertEqual(c1["status"], "PASS", c1)
+            self.assertEqual(len(c1["covers_reached"]), 10, c1["covers_reached"])
+            self.assertTrue(all(c["src"] for c in c1["covers_reached"]), c1["covers_reached"])
+            self.assertGreaterEqual(c1["max_cover_step"], 11)
+
+            # Log-only parsing (remote / live polling without PASS file) must also recover all covers
+            fake_trunc_log = "\n".join(
+                [
+                    f"SBY 0:00:00 [t] engine_0: ## 0:00:00 Reached cover statement in step {k} at top: sub.c_{k}"
+                    for k in range(1, 11)
+                ]
+                + [
+                    "SBY 0:00:00 [t] summary: cover trace: t/engine_0/trace0.yw",
+                    "SBY 0:00:00 [t] summary:   reached cover statement top.\\sub.c_1 at x.sv:10 step 1",
+                    "SBY 0:00:00 [t] summary: and 9 further traces",
+                    "SBY 0:00:00 [t] DONE (PASS, rc=0)",
+                ]
+            )
+            parsed_log_only = sby_engine._parse_sby_output(fake_trunc_log)
+            self.assertEqual(len(parsed_log_only["covers_reached"]), 10)
+            self.assertEqual(parsed_log_only["max_cover_step"], 10)
+
+            # --- #2: evidence_dir isolates trace0.vcd across multiple runs ---
+            c2 = fv_run_sby(
+                files=[str(sv_many)], top="many_cov", mode="cover", depth=15,
+                engine="smtbmc boolector", keep_traces=True,
+            )
+            self.assertEqual(c2["status"], "PASS")
+            ev_dir = tmp / "evidence"
+            rep = fv_generate_report(
+                module_name="many_cov", run_ids=[c1["run_id"], c2["run_id"]],
+                frontend="slang", proof_type="BMC", bridging_status="None",
+                parameters_used={}, production_extrapolation="n/a", assumptions=[],
+                evidence_dir=str(ev_dir), cleanup_temp_traces=False,
+            )
+            ev = rep["exported_evidence"]
+            r1_dir = ev_dir / c1["run_id"]
+            r2_dir = ev_dir / c2["run_id"]
+            self.assertTrue((r1_dir / "trace0.vcd").is_file())
+            self.assertTrue((r2_dir / "trace0.vcd").is_file())
+            self.assertEqual(len(ev["exported_traces"][c1["run_id"]]), len(c1["trace_files"]))
+            self.assertEqual(len(ev["exported_traces"][c2["run_id"]]), len(c2["trace_files"]))
+            self.assertEqual(
+                len(ev["copied_traces"]),
+                len(c1["trace_files"]) + len(c2["trace_files"]),
+            )
+
+            # --- #3: fv_check_mutation(strategy='random') engine transparency & guards ---
+            mut_default = fv_check_mutation(
+                files=[SYNC_FIFO, FV_SYNC_FIFO], top="fv_sync_fifo",
+                strategy="random", target_module="sync_fifo", num_mutations=2, depth=6,
+            )
+            self.assertTrue(mut_default["ok"], mut_default)
+            self.assertEqual(mut_default["engine"], "abc bmc3")
+            self.assertFalse(any("ignored" in w for w in mut_default.get("warnings", [])))
+
+            mut_warn = fv_check_mutation(
+                files=[SYNC_FIFO, FV_SYNC_FIFO], top="fv_sync_fifo",
+                strategy="random", target_module="sync_fifo", num_mutations=2, depth=6,
+                engine="smtbmc yices",
+            )
+            self.assertTrue(mut_warn["ok"], mut_warn)
+            self.assertEqual(mut_warn["engine"], "abc bmc3")
+            self.assertTrue(
+                any("abc bmc3" in w and "smtbmc yices" in w for w in mut_warn.get("warnings", [])),
+                mut_warn.get("warnings"),
+            )
+            with self.assertRaises(ValueError):
+                fv_check_mutation(
+                    files=[SYNC_FIFO, FV_SYNC_FIFO], top="fv_sync_fifo",
+                    strategy="random", target_module="sync_fifo", num_mutations=2, depth=6,
+                    multiclock=True,
+                )
+
+            # --- #4: max_bmc_step = completed steps only; in_progress_bmc_step = interrupted step ---
+            p_cancel = sby_engine._parse_sby_output(
+                "engine_0: ## 0:00:00 Checking assumptions in step 24..\n"
+                "engine_0: ## 0:00:00 Checking assertions in step 24..\n"
+                "engine_0: ## 0:00:05 Checking assumptions in step 25..\n"
+                "engine_0: ## 0:00:05 Checking assertions in step 25..\n"
+                "engine_0: ## 0:05:05 waiting for solver (5 minutes)\n"
+            )
+            self.assertEqual(p_cancel["max_bmc_step"], 24)
+            self.assertEqual(p_cancel["in_progress_bmc_step"], 25)
+
+            p_step0 = sby_engine._parse_sby_output(
+                "engine_0: ## 0:00:00 Checking assumptions in step 0..\n"
+                "engine_0: ## 0:00:00 Checking assertions in step 0..\n"
+            )
+            self.assertIsNone(p_step0["max_bmc_step"])
+            self.assertEqual(p_step0["in_progress_bmc_step"], 0)
+
+            p_pass = sby_engine._parse_sby_output(
+                "engine_0: ## 0:00:00 Checking assertions in step 9..\n"
+                "engine_0: ## 0:00:00 Status: passed\n"
+                "DONE (PASS, rc=0)\n"
+            )
+            self.assertEqual(p_pass["max_bmc_step"], 9)
+            self.assertIsNone(p_pass["in_progress_bmc_step"])
+
+            # Interleaved prove streams: induction Status: failed must NOT mark basecase step 19 completed
+            p_interleaved = sby_engine._parse_sby_output(
+                "engine_0.basecase: ## 0:00:00 Checking assertions in step 18..\n"
+                "engine_0.basecase: ## 0:00:01 Checking assumptions in step 19..\n"
+                "engine_0.basecase: ## 0:00:01 Checking assertions in step 19..\n"
+                "engine_0.induction: ## 0:00:02 Trying induction in step 19..\n"
+                "engine_0.induction: ## 0:00:02 Status: failed\n"
+                "DONE (FAIL, rc=2)\n"
+            )
+            self.assertEqual(p_interleaved["max_bmc_step"], 18)
+            self.assertEqual(p_interleaved["in_progress_bmc_step"], 19)
+
+            p_abc = sby_engine._parse_sby_output(
+                "engine_0: 26 + : Var = 100. Cla = 200.\n"
+                "engine_0: 27 + : Var = 120. Cla = 240.\n"
+            )
+            self.assertEqual(p_abc["max_bmc_step"], 27)
+            self.assertIsNone(p_abc["in_progress_bmc_step"])
+        finally:
+            cleanup_all_retained()
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -210,6 +210,7 @@ class RunRegistry:
         max_cover_step: Optional[int] = None
         mutation_notes: list[str] = []
         trace_paths: list[str] = []
+        trace_entries: list[dict[str, str]] = []
         # Per input file (by path): every digest seen, and which runs saw it. A file with more than
         # one digest was edited between the listed runs, so those runs checked different designs.
         versions: dict[str, dict[str, list[str]]] = {}
@@ -229,6 +230,7 @@ class RunRegistry:
             for tp in res.get("trace_files", []) or []:
                 if tp not in trace_paths:
                     trace_paths.append(tp)
+                trace_entries.append({"run_id": rid, "path": tp})
 
             if tool == "fv_run_sby":
                 mode = res.get("mode", "sby")
@@ -338,13 +340,38 @@ class RunRegistry:
             "input_hashes": all_hashes,
             "input_drift": input_drift,
             "trace_paths": trace_paths,
+            "trace_entries": trace_entries,
         }
 
     def export_evidence(self, run_ids: Sequence[str], evidence_dir: str | Path) -> dict[str, Any]:
-        """Explicitly persist run JSON snapshots & available trace files to a user-chosen directory."""
+        """Explicitly persist run JSON snapshots & available trace files to a user-chosen directory.
+
+        Traces are organized into per-run subdirectories (`<evidence_dir>/<run_id>/<filename>`) so
+        multiple runs producing identically named files (e.g., `trace0.vcd`) never overwrite each other.
+        """
         summary = self.summarize_for_report(run_ids)
         dst_dir = Path(evidence_dir).resolve()
         dst_dir.mkdir(parents=True, exist_ok=True)
+        copied_traces: list[str] = []
+        exported_traces: dict[str, list[str]] = {}
+        for entry in summary["trace_entries"]:
+            rid = entry["run_id"]
+            src = Path(entry["path"])
+            if not (src.exists() and src.is_file()):
+                continue
+            run_dir = dst_dir / rid
+            run_dir.mkdir(parents=True, exist_ok=True)
+            dst = run_dir / src.name
+            if dst.exists():
+                stem, suf = src.stem, src.suffix
+                idx = 1
+                while (run_dir / f"{stem}_{idx}{suf}").exists():
+                    idx += 1
+                dst = run_dir / f"{stem}_{idx}{suf}"
+            shutil.copy2(src, dst)
+            copied_traces.append(str(dst))
+            exported_traces.setdefault(rid, []).append(f"{rid}/{dst.name}")
+
         manifest_path = dst_dir / "evidence_manifest.json"
         manifest_path.write_text(
             json.dumps(
@@ -353,6 +380,7 @@ class RunRegistry:
                     "run_ids": list(run_ids),
                     "input_hashes": summary["input_hashes"],
                     "input_drift": summary["input_drift"],
+                    "exported_traces": exported_traces,
                     "runs": summary["records"],
                 },
                 indent=2,
@@ -361,17 +389,11 @@ class RunRegistry:
             + "\n",
             encoding="utf-8",
         )
-        copied_traces: list[str] = []
-        for tp in summary["trace_paths"]:
-            src = Path(tp)
-            if src.exists() and src.is_file():
-                dst = dst_dir / src.name
-                shutil.copy2(src, dst)
-                copied_traces.append(str(dst))
         return {
             "evidence_dir": str(dst_dir),
             "manifest": str(manifest_path),
             "copied_traces": copied_traces,
+            "exported_traces": exported_traces,
         }
 
 
