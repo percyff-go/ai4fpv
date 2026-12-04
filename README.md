@@ -1,8 +1,8 @@
-# AI4FPV (`v1.0.0-rc3`) — Thin MCP + Strong Skill for RTL Formal Verification
+# AI4FPV (`v1.0.0-rc4`) — Thin MCP + Strong Skill for RTL Formal Verification
 
-**AI4FPV** lets an AI coding agent (Claude Code, GitHub Copilot CLI) run RTL formal verification with the open-source **OSS CAD Suite** (`SymbiYosys`, `Yosys/Slang`, `ABC`, `Bitwuzla`, `Boolector`, `Yices`, `Z3`, `Pono`). It has two parts:
+**AI4FPV** lets an AI coding agent (Claude Code, GitHub Copilot CLI, Cursor, or any MCP client) run RTL formal verification with the open-source **OSS CAD Suite** (`SymbiYosys`, `Yosys/Slang`, `ABC`, `Bitwuzla`, `Boolector`, `Yices`, `Z3`, `Pono`). It has two parts:
 
-- an **MCP server** (`fpv-mcp`, 14 tools) that runs `sby` and friends in isolated work directories and returns structured results plus the exact script it executed;
+- an **MCP server** (`fpv-mcp`: 14 tools, 6 skill resources, 4 workflow prompts) that runs `sby` and friends in isolated work directories and returns structured results plus the exact script it executed;
 - a **skill** (`rtl-fpv-workflow`) that tells the agent how to use those tools without drawing wrong conclusions: cover before BMC, induction counterexamples are not bugs, and so on.
 
 It is a transparent helper around mature upstream tools, not an automated sign-off platform.
@@ -13,12 +13,37 @@ Released under the MIT License, see `LICENSE`.
 
 | Need | Notes |
 |---|---|
-| Windows 10/11 | The only platform it has been tested on. Process-tree cleanup uses Windows facilities; Linux is untested. |
+| OS | Developed and verified on Windows 10/11; the MCP server (`fpv-mcp`) also runs on Linux (process-group cleanup uses POSIX `killpg`, remote offload uses SSH). |
 | Python 3.10 or newer | Developed and tested with 3.12. |
-| OSS CAD Suite | Download a Windows release from <https://github.com/YosysHQ/oss-cad-suite-build/releases> and unpack it anywhere. Tested with the 2026-10-19 build. The suite must include the `slang` Yosys plugin for full SystemVerilog support (`fv_env_check` tells you). |
-| Python packages `mcp>=2.1`, `anyio>=4.1`, `pydantic>=2` | Installed for you by `--install-editable`. |
+| OSS CAD Suite | Download a release from <https://github.com/YosysHQ/oss-cad-suite-build/releases> and unpack it anywhere. Tested with the 2026-10-19 build. The suite must include the `slang` Yosys plugin for full SystemVerilog support (`fv_env_check` tells you). |
+| Python packages `mcp>=2.1`, `anyio>=4.1`, `pydantic>=2` | Installed automatically by `pip` / `uvx` or `--install-editable`. |
 
 ## Install
+
+### Option 1: Quick Install via `uvx` or `pip` (Recommended)
+
+Run directly with [`uvx`](https://docs.astral.sh/uv/) (no manual clone needed):
+
+```json
+{
+  "mcpServers": {
+    "fpv-mcp": {
+      "command": "uvx",
+      "args": ["--from", "ai4fpv", "fpv-mcp"]
+    }
+  }
+}
+```
+
+Or install with `pip`:
+
+```bash
+pip install ai4fpv
+# Then register `fpv-mcp` as an MCP server, or install both MCP + local Skill automatically:
+python -m fpv_mcp.installer --target claude --verify
+```
+
+### Option 2: From a Local Clone / Release Archive
 
 Unpack or clone this folder somewhere permanent (the agent's configuration will point at it), then from that folder:
 
@@ -77,6 +102,13 @@ About one minute; needs only the OSS CAD Suite.
 
 Every proving tool returns `generated_sby` / `generated_ys`, the script it ran, so results can be reproduced with plain `sby` / `yosys`.
 
+## MCP Resources & Prompts
+
+Clients that do not load local skill directories can read the complete workflow and invoke guided prompts directly over MCP:
+
+- **Resources (6):** `ai4fpv://skill/rtl-fpv-workflow` (`SKILL.md`) plus `ai4fpv://skill/references/{property-patterns,solver-escalation,sec-and-bridging,certificate,signoff}`.
+- **Prompts (4):** `fpv_verify_rtl`, `fpv_triage_cex`, `fpv_run_sec`, `fpv_prove_with_certificate`.
+
 ## Known Limits
 
 - **Netlist SEC needs behavioural models of the netlist's primitives.** Pass them with `extra_prim_files` unless this edition includes built-in ones (`fv_list_models` shows what is installed).
@@ -125,10 +157,10 @@ Copy or link `skills\rtl-fpv-workflow` into the agent's skills directory (`~/.cl
 | Path | Contents |
 |---|---|
 | `fpv_mcp\` | MCP server and engines (server, sby, sec, mutation, vcd, installer, ...) |
-| `skills\rtl-fpv-workflow\` | `SKILL.md` (rules + workflow) and 4 reference guides (patterns, solvers, SEC, sign-off) |
+| `skills\rtl-fpv-workflow\` | `SKILL.md` (rules + workflow) and 5 reference guides (patterns, solvers, SEC, certificates, sign-off) |
 | `examples\demo_fifo\` | Self-contained formal verification and equivalence-checking demo |
 | `scripts\` | `install_ai4fpv.cmd` / `.ps1` |
-| `tests\test_fpv_mcp.py` | 15 end-to-end suites; also the installation self-check |
+| `tests\test_fpv_mcp.py` | 22 end-to-end suites; also the installation self-check |
 | `FEEDBACK_TEMPLATE.md` | How to report a problem |
 | `LICENSE` | MIT License |
 

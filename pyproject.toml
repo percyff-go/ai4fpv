@@ -1,12 +1,38 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "ai4fpv"
-version = "1.0.0rc3"
+version = "1.0.0rc4"
 description = "AI-assisted RTL Formal Verification (FPV / SEC / Mutation) MCP Server and Skill suite built on OSS CAD Suite."
+readme = "README.md"
+license = "MIT"
+authors = [{ name = "percyff-go" }]
 requires-python = ">=3.10"
+keywords = [
+    "mcp",
+    "formal-verification",
+    "rtl",
+    "verilog",
+    "systemverilog",
+    "symbiyosys",
+    "yosys",
+    "fpv",
+    "eda",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Electronic Design Automation (EDA)",
+]
 # Lower bounds are the versions this was developed and tested with (mcp 2.1.1, anyio 4.14 on
 # Python 3.12). The server relies on mcp 2.x running synchronous tools on worker threads and on
 # anyio's `abandon_on_cancel`; older releases are untested.
@@ -16,9 +42,22 @@ dependencies = [
     "pydantic>=2.0.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/percyff-go/ai4fpv"
+Repository = "https://github.com/percyff-go/ai4fpv"
+Issues = "https://github.com/percyff-go/ai4fpv/issues"
+
 [project.scripts]
 fpv-mcp = "fpv_mcp.server:main"
 
-[tool.setuptools.packages.find]
-where = ["."]
-include = ["fpv_mcp*"]
+[tool.setuptools]
+packages = ["fpv_mcp", "fpv_mcp._skill_data", "fpv_mcp._skill_data.references"]
+
+[tool.setuptools.package-dir]
+"fpv_mcp" = "fpv_mcp"
+"fpv_mcp._skill_data" = "skills/rtl-fpv-workflow"
+"fpv_mcp._skill_data.references" = "skills/rtl-fpv-workflow/references"
+
+[tool.setuptools.package-data]
+"fpv_mcp._skill_data" = ["*.md"]
+"fpv_mcp._skill_data.references" = ["*.md"]

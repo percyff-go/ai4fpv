@@ -15,7 +15,9 @@ from .config import PACKAGE_ROOT
 
 SKILL_NAME = "rtl-fpv-workflow"
 MCP_SERVER_KEY = "fpv-mcp"
-SOURCE_SKILL_DIR = PACKAGE_ROOT / "skills" / SKILL_NAME
+_REPO_SKILL_DIR = PACKAGE_ROOT / "skills" / SKILL_NAME
+_WHEEL_SKILL_DIR = Path(__file__).resolve().parent / "_skill_data"
+SOURCE_SKILL_DIR = _REPO_SKILL_DIR if _REPO_SKILL_DIR.exists() else _WHEEL_SKILL_DIR
 
 
 def resolve_target_paths(

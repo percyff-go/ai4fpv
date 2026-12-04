@@ -2078,6 +2078,65 @@ class TestAI4FPVLocalE2E(unittest.TestCase):
             cleanup_all_retained()
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_23_mcp_resources_and_prompts_stdio(self) -> None:
+        """MCP server exposes tools, skill resources, and workflow prompts over stdio."""
+        import asyncio
+        import os
+        import sys
+
+        try:
+            from mcp import ClientSession, StdioServerParameters
+            from mcp.client.stdio import stdio_client
+        except ImportError:
+            self.skipTest("mcp client API not available")
+
+        async def probe() -> tuple[set[str], set[str], str, set[str], str]:
+            params = StdioServerParameters(
+                command=sys.executable,
+                args=["-m", "fpv_mcp.server"],
+                env={**os.environ, "PYTHONPATH": str(REPO_ROOT)},
+            )
+            async with stdio_client(params) as (r, w):
+                async with ClientSession(r, w) as session:
+                    await session.initialize()
+                    tools = {t.name for t in (await session.list_tools()).tools}
+                    resources = {str(res.uri) for res in (await session.list_resources()).resources}
+                    skill_res = await session.read_resource("ai4fpv://skill/rtl-fpv-workflow")
+                    skill_text = skill_res.contents[0].text
+                    prompts = {p.name for p in (await session.list_prompts()).prompts}
+                    got = await session.get_prompt(
+                        "fpv_verify_rtl", {"files": "rtl/foo.sv", "top": "foo"}
+                    )
+                    prompt_text = got.messages[0].content.text
+                    return tools, resources, skill_text, prompts, prompt_text
+
+        tools, resources, skill_text, prompts, prompt_text = asyncio.run(probe())
+        self.assertGreaterEqual(len(tools), 14)
+        self.assertIn("fv_run_sby", tools)
+        self.assertEqual(
+            resources,
+            {
+                "ai4fpv://skill/rtl-fpv-workflow",
+                "ai4fpv://skill/references/property-patterns",
+                "ai4fpv://skill/references/solver-escalation",
+                "ai4fpv://skill/references/sec-and-bridging",
+                "ai4fpv://skill/references/certificate",
+                "ai4fpv://skill/references/signoff",
+            },
+        )
+        self.assertIn("Cover before BMC", skill_text)
+        self.assertEqual(
+            prompts,
+            {
+                "fpv_verify_rtl",
+                "fpv_triage_cex",
+                "fpv_run_sec",
+                "fpv_prove_with_certificate",
+            },
+        )
+        self.assertIn("`foo`", prompt_text)
+        self.assertIn("fv_env_check", prompt_text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,12 +7,13 @@ import datetime
 import functools
 import threading
 import time
+from pathlib import Path
 from typing import Any, Optional
 
 import anyio
 import anyio.to_thread
 
-from .config import DEFAULT_CONFIG, OSS_CAD_SETUP_HINT
+from .config import DEFAULT_CONFIG, OSS_CAD_SETUP_HINT, PACKAGE_ROOT
 from .models_catalog import list_models, vendor_library
 from .mutation_engine import check_mutation_coverage, check_targeted_mutations
 from .remote import check_ssh_host
@@ -1199,6 +1200,155 @@ def fv_generate_report(
         "cleaned_temp_dirs": cleaned,
         "report_markdown": "\n".join(lines) + "\n",
     }
+
+
+# ---------------------------------------------------------------------------------------------
+# MCP Resources: expose the rtl-fpv-workflow skill & reference guides to any MCP client
+# (works both from a source checkout and from a pip/uvx-installed wheel).
+# ---------------------------------------------------------------------------------------------
+def _read_skill_doc(rel_path: str) -> str:
+    candidates = (
+        PACKAGE_ROOT / "skills" / "rtl-fpv-workflow" / rel_path,
+        Path(__file__).resolve().parent / "_skill_data" / rel_path,
+    )
+    for path in candidates:
+        if path.is_file():
+            return path.read_text(encoding="utf-8")
+    raise FileNotFoundError(f"Bundled skill document not found: {rel_path}")
+
+
+@mcp.resource(
+    "ai4fpv://skill/rtl-fpv-workflow",
+    name="rtl-fpv-workflow",
+    title="AI4FPV RTL Formal Verification Workflow (SKILL.md)",
+    description="Core rules and end-to-end workflow for RTL FPV, SEC, mutation checks, and sign-off.",
+    mime_type="text/markdown",
+)
+def resource_skill_main() -> str:
+    return _read_skill_doc("SKILL.md")
+
+
+@mcp.resource(
+    "ai4fpv://skill/references/property-patterns",
+    name="property-patterns",
+    title="SVA Property & Harness Patterns",
+    description="Tested templates for reset guards, handshakes, FIFO data-integrity trackers, probe binding, deadlock, and arbiter fairness.",
+    mime_type="text/markdown",
+)
+def resource_ref_property_patterns() -> str:
+    return _read_skill_doc("references/property_patterns.md")
+
+
+@mcp.resource(
+    "ai4fpv://skill/references/solver-escalation",
+    name="solver-escalation",
+    title="Solver Escalation & K-Induction Triage",
+    description="Engine selection matrix, per-property decomposition, deep BMC budgeting, and k-induction helper-invariant triage.",
+    mime_type="text/markdown",
+)
+def resource_ref_solver_escalation() -> str:
+    return _read_skill_doc("references/solver_escalation.md")
+
+
+@mcp.resource(
+    "ai4fpv://skill/references/sec-and-bridging",
+    name="sec-and-bridging",
+    title="Sequential Equivalence Checking (SEC) & Hardware Bridging",
+    description="RTL-vs-RTL and RTL-vs-netlist SEC options, custom miters, primitive coverage, and synthesis bridging.",
+    mime_type="text/markdown",
+)
+def resource_ref_sec_and_bridging() -> str:
+    return _read_skill_doc("references/sec_and_bridging.md")
+
+
+@mcp.resource(
+    "ai4fpv://skill/references/certificate",
+    name="certificate",
+    title="Inductive Invariant Certificates (fv_verify_certificate)",
+    description="How to write 1-inductive SMT-LIB certificates for hard properties, signal naming, and CTI iteration.",
+    mime_type="text/markdown",
+)
+def resource_ref_certificate() -> str:
+    return _read_skill_doc("references/certificate.md")
+
+
+@mcp.resource(
+    "ai4fpv://skill/references/signoff",
+    name="signoff",
+    title="Mutation Quality Gate & Sign-off Reports",
+    description="Targeted and random mutation sanity checks, input drift auditing, and trustworthy sign-off reporting.",
+    mime_type="text/markdown",
+)
+def resource_ref_signoff() -> str:
+    return _read_skill_doc("references/signoff.md")
+
+
+# ---------------------------------------------------------------------------------------------
+# MCP Prompts: reusable prompt workflows for common formal verification tasks.
+# ---------------------------------------------------------------------------------------------
+@mcp.prompt(
+    name="fpv_verify_rtl",
+    title="Verify RTL Module End-to-End",
+    description="Run the full AI4FPV formal verification flow (analyze -> cover -> BMC -> unbounded proof -> mutation -> report).",
+)
+def prompt_verify_rtl(files: str, top: str, spec_summary: str = "") -> str:
+    spec_block = f"\nSpecification requirements to verify:\n{spec_summary.strip()}\n" if spec_summary.strip() else ""
+    return (
+        f"Formally verify RTL module `{top}` from files: {files}.{spec_block}\n"
+        "Follow the AI4FPV workflow (`ai4fpv://skill/rtl-fpv-workflow`):\n"
+        "1. Call `fv_env_check()` and `fv_analyze_design` first; check FF counts, missing modules, and semantic hazards.\n"
+        "2. Write a standalone harness `fv_<top>.sv` (never modify DUT RTL; observe internals with `probes`/`post_mem_probes`).\n"
+        "3. Run `fv_run_sby(mode='cover')` first and confirm every scenario is reachable; record `max_cover_step`.\n"
+        "4. Run `fv_run_sby(mode='bmc', depth > max_cover_step)` (use `background=True` for runs that may exceed ~20 min).\n"
+        "5. Escalate to unbounded proofs with `fv_prove_per_property`; triage any CEX via `fv_inspect_cex`.\n"
+        "6. Run a mutation sanity check (`fv_check_mutation`) and generate a registry-bound report (`fv_generate_report`)."
+    )
+
+
+@mcp.prompt(
+    name="fpv_triage_cex",
+    title="Triage Formal Counterexample Trace",
+    description="Inspect a BMC or k-induction VCD trace and determine whether it is an RTL bug, missing env assume, or unreachable induction state.",
+)
+def prompt_triage_cex(vcd_path: str, signals: str = "") -> str:
+    sig_hint = f" Focus on signals: {signals}." if signals.strip() else ""
+    return (
+        f"Inspect counterexample waveform `{vcd_path}` with `fv_inspect_cex`.{sig_hint}\n"
+        "Read `trace_type`, `step_0_state`, and (if present) `step_0_constant_signals`:\n"
+        "- If `bmc_cex`: trace is reachable from reset. Determine if it is an RTL defect, a buggy assertion, or a missing documented environment assumption (re-run cover after adding any `assume`).\n"
+        "- If `k_induction_cex`: state in one sentence why step 0 is unreachable from reset, propose a helper invariant as an `assert` (`h_*`, NEVER `assume`) that is false at step 0, and re-run."
+    )
+
+
+@mcp.prompt(
+    name="fpv_run_sec",
+    title="Run Sequential Equivalence Checking (SEC)",
+    description="Prove sequential equivalence between two RTL versions or between RTL and a synthesized gate-level netlist.",
+)
+def prompt_run_sec(gold_files: str, gate_files: str, top_module: str, netlist: bool = False) -> str:
+    tool = "fv_run_sec_netlist" if netlist else "fv_run_sec_rtl"
+    return (
+        f"Run sequential equivalence checking for `{top_module}` using `{tool}`:\n"
+        f"- Gold / RTL files: {gold_files}\n"
+        f"- Gate / Netlist files: {gate_files}\n"
+        "Consult `ai4fpv://skill/references/sec-and-bridging` for reset/clock/valid-qualified output options and custom miters. "
+        "Verify `actual_miter_mode`, `equivalence_semantics`, and `warnings`; if `NOT_EQUIVALENT`, inspect the returned CEX VCD with `fv_inspect_cex`."
+    )
+
+
+@mcp.prompt(
+    name="fpv_prove_with_certificate",
+    title="Prove Hard Property with Inductive Certificate",
+    description="Draft and verify a 1-inductive SMT-LIB invariant certificate when automated IC3/PDR engines time out.",
+)
+def prompt_prove_with_certificate(files: str, top: str, property_name: str) -> str:
+    return (
+        f"Prove assertion `{property_name}` in `{top}` ({files}) via `fv_verify_certificate`.\n"
+        "Read `ai4fpv://skill/references/certificate` first, then:\n"
+        f"1. Inspect the RTL registers, counters, queues, and phase relations in the cone of `{property_name}`.\n"
+        "2. Write a `.smt2` certificate using only `define-fun` predicates (no `assert`/`declare-fun`).\n"
+        "3. Run `fv_verify_certificate`, iterate on any failed obligation (initiation / target / consecution) using the returned counterexample values, and verify the invariant is non-empty."
+    )
 
 
 def main() -> None:
