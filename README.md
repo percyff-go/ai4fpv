@@ -1,4 +1,4 @@
-# AI4FPV (`v1.0.0-rc4`) — Thin MCP + Strong Skill for RTL Formal Verification
+# AI4FPV (`v1.0.0`) — Thin MCP + Strong Skill for RTL Formal Verification
 
 **AI4FPV** lets an AI coding agent (Claude Code, GitHub Copilot CLI, Cursor, or any MCP client) run RTL formal verification with the open-source **OSS CAD Suite** (`SymbiYosys`, `Yosys/Slang`, `ABC`, `Bitwuzla`, `Boolector`, `Yices`, `Z3`, `Pono`). It has two parts:
 
@@ -29,7 +29,7 @@ Run directly with [`uvx`](https://docs.astral.sh/uv/) (no manual clone needed):
   "mcpServers": {
     "fpv-mcp": {
       "command": "uvx",
-      "args": ["--from", "ai4fpv", "fpv-mcp"]
+      "args": ["ai4fpv"]
     }
   }
 }
@@ -39,7 +39,7 @@ Or install with `pip`:
 
 ```bash
 pip install ai4fpv
-# Then register `fpv-mcp` as an MCP server, or install both MCP + local Skill automatically:
+# Launch the MCP server directly via `ai4fpv` (or `fpv-mcp`), or register MCP + local Skill:
 python -m fpv_mcp.installer --target claude --verify
 ```
 

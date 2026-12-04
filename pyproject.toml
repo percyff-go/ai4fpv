@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ai4fpv"
-version = "1.0.0rc4"
+version = "1.0.0"
 description = "AI-assisted RTL Formal Verification (FPV / SEC / Mutation) MCP Server and Skill suite built on OSS CAD Suite."
 readme = "README.md"
 license = "MIT"
@@ -48,6 +48,7 @@ Repository = "https://github.com/percyff-go/ai4fpv"
 Issues = "https://github.com/percyff-go/ai4fpv/issues"
 
 [project.scripts]
+ai4fpv = "fpv_mcp.server:main"
 fpv-mcp = "fpv_mcp.server:main"
 
 [tool.setuptools]
