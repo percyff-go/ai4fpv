@@ -2,7 +2,7 @@
 
 **AI4FPV** lets an AI coding agent (Claude Code, GitHub Copilot CLI, Cursor, or any MCP client) run RTL formal verification with the open-source **OSS CAD Suite** (`SymbiYosys`, `Yosys/Slang`, `ABC`, `Bitwuzla`, `Boolector`, `Yices`, `Z3`, `Pono`). It has two parts:
 
-- an **MCP server** (`fpv-mcp`: 14 tools, 6 skill resources, 4 workflow prompts) that runs `sby` and friends in isolated work directories and returns structured results plus the exact script it executed;
+- an **MCP server** (`fpv-mcp`: 15 tools, 6 skill resources, 4 workflow prompts) that runs `sby` and friends in isolated work directories and returns structured results plus the exact script it executed;
 - a **skill** (`rtl-fpv-workflow`) that tells the agent how to use those tools without drawing wrong conclusions: cover before BMC, induction counterexamples are not bugs, and so on.
 
 It is a transparent helper around mature upstream tools, not an automated sign-off platform.
@@ -81,13 +81,14 @@ python -m unittest discover -s tests
 ```
 About one minute; needs only the OSS CAD Suite.
 
-## Tools (14)
+## Tools (15)
 
 | Tool | Purpose |
 |---|---|
-| `fv_env_check` | Is the toolchain usable (`ready`, `problems`), which tools and versions |
+| `fv_env_check` | Is the toolchain usable (`ready`, `problems`), which tools and versions (including optional Synplify Pro) |
 | `fv_list_models` | Built-in formal models and SEC primitive models included in this edition, if any |
-| `fv_analyze_design` | Elaborate RTL: FF/memory sizes, assert/cover inventory, missing modules, semantic-hazard lint |
+| `fv_analyze_design` | Elaborate RTL: FF/memory sizes, assert/cover inventory, missing modules, semantic-hazard lint (optional `run_synplify_check=True` compile cross-check) |
+| `fv_run_synplify` | Run Synplify Pro in an isolated workspace: `mode="compile"` for fast real synthesis lint/latch checks, or `mode="synthesize"` to generate a `.vm` netlist + resource usage |
 | `fv_run_sby` | Isolated SBY run (existing `.sby`, or files + probes/cutpoints, `skip`, `extra_options`); `background=True` for long runs; reports `expectation_met` for `expect fail` tasks |
 | `fv_job_status` | Poll a background job: step reached so far, or the final result (`wait_sec` to block) |
 | `fv_job_cancel` | Cancel a background job and kill its process tree |
@@ -95,7 +96,7 @@ About one minute; needs only the OSS CAD Suite.
 | `fv_verify_certificate` | Check an inductive invariant you propose for one assertion (SMT-LIB `define-fun` only; z3 or bitwuzla); names the failed obligation and the state values of one failing case |
 | `fv_inspect_cex` | Counterexample VCD as a Markdown table: one row per clock cycle, caller-ordered columns, step windows |
 | `fv_run_sec_rtl` | RTL-vs-RTL sequential equivalence (multi-clock/reset, `valid_qualified_outputs`, counterexample VCD) |
-| `fv_run_sec_netlist` | RTL-vs-Synplify `.vm` equivalence with primitive audit; refuses unmodelled hard macros |
+| `fv_run_sec_netlist` | RTL-vs-Synplify `.vm` equivalence with primitive audit; omit `synplify_vm_file` to auto-synthesize via Synplify Pro in one step; refuses unmodelled hard macros |
 | `fv_check_mutation` | Targeted or random mutation check: can the assertions fail at all? |
 | `fv_export_yosys_netlist` | Yosys netlist for simulation bridging |
 | `fv_generate_report` | Sign-off report filled in from the server's run records |
@@ -128,6 +129,7 @@ Set these in the `env` block of the `fpv-mcp` entry in the agent's MCP configura
 | Variable | Default | Purpose |
 |---|---|---|
 | `FPV_OSS_CAD_DIR` | Auto: `yosys` on `PATH`, then `D:\oss-cad`, `C:\oss-cad`, `C:\oss-cad-suite`, `%USERPROFILE%\oss-cad-suite` | OSS CAD Suite root. If set, it must be right: a wrong value is reported, not silently replaced. |
+| `FPV_SYNPLIFY_BIN` | Auto from `PATH` (`synpwrap`/`synbatch`) | Optional Synplify Pro batch binary for `fv_run_synplify` and one-step `fv_run_sec_netlist` |
 | `FPV_DEFAULT_TIMEOUT` | `600` | Default solver timeout in seconds |
 | `FPV_MAX_WORKERS` | `max(1, min(4, cpu_count // 2))` | Parallel workers for per-property proofs and background jobs |
 | `FPV_SSH_HOST` / `FPV_REMOTE_ENV` / `FPV_REMOTE_TMP` | `testhost` / `~/fv-tools/env.sh` / `/tmp/ai4fpv_jobs` | Optional SSH offload to a Linux host you configure yourself; unused unless a tool is called with `target="testhost"` |
@@ -160,7 +162,7 @@ Copy or link `skills\rtl-fpv-workflow` into the agent's skills directory (`~/.cl
 | `skills\rtl-fpv-workflow\` | `SKILL.md` (rules + workflow) and 5 reference guides (patterns, solvers, SEC, certificates, sign-off) |
 | `examples\demo_fifo\` | Self-contained formal verification and equivalence-checking demo |
 | `scripts\` | `install_ai4fpv.cmd` / `.ps1` |
-| `tests\test_fpv_mcp.py` | 22 end-to-end suites; also the installation self-check |
+| `tests\test_fpv_mcp.py` | 23 end-to-end suites; also the installation self-check |
 | `FEEDBACK_TEMPLATE.md` | How to report a problem |
 | `LICENSE` | MIT License |
 

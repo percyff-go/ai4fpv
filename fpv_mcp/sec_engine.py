@@ -1058,8 +1058,8 @@ def _run_miter_dprove(
 
 def run_sec_netlist(
     rtl_files: Sequence[str | Path],
-    synplify_vm_file: str | Path,
-    top_module: str,
+    synplify_vm_file: Optional[str | Path] = None,
+    top_module: str = "",
     *,
     extra_prim_files: Optional[Sequence[str | Path]] = None,
     shared_stub_files: Optional[Sequence[str | Path]] = None,
@@ -1084,11 +1084,17 @@ def run_sec_netlist(
     keep_traces: bool = True,
     seq_depth: int = 4,
     induct_steps: int = 10,
+    technology: Optional[str] = None,
+    part: Optional[str] = None,
+    package: Optional[str] = None,
+    speed_grade: Optional[str] = None,
     timeout_sec: int = 300,
     config: FPVConfig = DEFAULT_CONFIG,
 ) -> dict[str, Any]:
     """
     Run RTL-vs-Synplify (.vm) netlist SEC:
+      0. If `synplify_vm_file` is omitted, invokes Synplify Pro automatically in an isolated
+         workspace to synthesize `rtl_files` into a temporary `.vm` netlist (cleaned up on exit).
       1. Audits all primitives in the .vm netlist against the installed built-in primitive libraries
          (see models_catalog) + extra_prim_files.
          Fails immediately with an explicit missing-primitive list if any cell lacks a Yosys model.
@@ -1097,6 +1103,9 @@ def run_sec_netlist(
          the synthesized `.vm` netlist + primitives with Yosys native Verilog (`-overwrite`, no `params`)
          so Synplify escaped identifiers (`\\in_d_ibuf[0] `) never crash `read_slang`.
     """
+    if not top_module:
+        raise ValueError("`top_module` is required for run_sec_netlist.")
+
     prim_files: list[Path] = []
     builtin_missing = False
     if use_builtin_prims:
@@ -1110,28 +1119,81 @@ def run_sec_netlist(
         if sf not in prim_files:
             prim_files.append(sf)
 
-    audit = audit_netlist_primitives(synplify_vm_file, prim_files, config=config)
-    if not audit["ok"]:
-        return {
-            "ok": False,
-            "verdict": "MISSING_PRIMITIVES",
-            "primitive_audit": audit,
-            "error": (
-                f"Synplify netlist instantiates primitives with no Yosys behavioural model: "
-                f"{audit['missing_primitives']}. Supply gate-only primitive models via extra_prim_files, "
-                "or align both gold & gate at the IP/hard-macro boundary via shared_stub_files."
-                + (
-                    " Note: this edition of AI4FPV does not include built-in primitive models, so every "
-                    "primitive in the netlist needs a model from extra_prim_files."
-                    if builtin_missing
-                    else ""
-                )
-            ),
-        }
-
     workdir = create_isolated_workdir("ai4fpv_sec_vm_")
     try:
-        vm_src = Path(synplify_vm_file).resolve()
+        auto_synthesized = False
+        synplify_summary: Optional[dict[str, Any]] = None
+        if synplify_vm_file is None:
+            from .synplify_engine import run_synplify
+
+            synth_vm = workdir / f"{top_module}.vm"
+            synth_inputs = [*rtl_files, *shared_paths]
+            syn_res = run_synplify(
+                files=synth_inputs,
+                top=top_module,
+                mode="synthesize",
+                defines=defines,
+                include_dirs=include_dirs,
+                params=params,
+                technology=technology,
+                part=part,
+                package=package,
+                speed_grade=speed_grade,
+                disable_io_insertion=True,
+                output_vm_path=synth_vm,
+                keep_vm=False,
+                timeout_sec=timeout_sec,
+                config=config,
+            )
+            synplify_summary = {
+                "ok": syn_res.get("ok"),
+                "device": syn_res.get("device"),
+                "elapsed_sec": syn_res.get("elapsed_sec"),
+                "warning_count": syn_res.get("warning_count", 0),
+                "error_count": syn_res.get("error_count", 0),
+                "inferred_latch_count": syn_res.get("inferred_latch_count", 0),
+                "inferred_latches": syn_res.get("inferred_latches", []),
+                "register_bits": syn_res.get("register_bits"),
+                "resource_usage": syn_res.get("resource_usage", {}),
+                "generated_prj": syn_res.get("generated_prj"),
+            }
+            if not syn_res.get("ok") or not synth_vm.is_file():
+                return {
+                    "ok": False,
+                    "verdict": "SYNTHESIS_FAILED",
+                    "auto_synthesized": True,
+                    "synplify_summary": synplify_summary,
+                    "error": syn_res.get("error") or "Automatic Synplify Pro synthesis failed before SEC.",
+                    "log_tail": syn_res.get("log_tail", ""),
+                }
+            vm_src = synth_vm
+            auto_synthesized = True
+        else:
+            vm_src = Path(synplify_vm_file).resolve()
+
+        audit = audit_netlist_primitives(vm_src, prim_files, config=config)
+        if not audit["ok"]:
+            out_fail: dict[str, Any] = {
+                "ok": False,
+                "verdict": "MISSING_PRIMITIVES",
+                "primitive_audit": audit,
+                "error": (
+                    f"Synplify netlist instantiates primitives with no Yosys behavioural model: "
+                    f"{audit['missing_primitives']}. Supply gate-only primitive models via extra_prim_files, "
+                    "or align both gold & gate at the IP/hard-macro boundary via shared_stub_files."
+                    + (
+                        " Note: this edition of AI4FPV does not include built-in primitive models, so every "
+                        "primitive in the netlist needs a model from extra_prim_files."
+                        if builtin_missing
+                        else ""
+                    )
+                ),
+            }
+            if auto_synthesized:
+                out_fail["auto_synthesized"] = True
+                out_fail["synplify_summary"] = synplify_summary
+            return out_fail
+
         converted, n_repl = prep_synplify_vm(vm_src.read_text(encoding="utf-8", errors="replace"))
         prepped_vm = workdir / f"prepped_{vm_src.name}"
         prepped_vm.write_text(converted, encoding="utf-8")
@@ -1173,6 +1235,9 @@ def run_sec_netlist(
         )
         result["primitive_audit"] = audit
         result["prep_vm_replacements"] = n_repl
+        if auto_synthesized:
+            result["auto_synthesized"] = True
+            result["synplify_summary"] = synplify_summary
         return result
     finally:
         cleanup_workdir(workdir)

@@ -276,14 +276,26 @@ class RunRegistry:
                 )
             elif tool in ("fv_run_sec_rtl", "fv_run_sec_netlist"):
                 sem = res.get("equivalence_semantics") or res.get("method", "sec")
+                auto_tag = " + auto-synplify" if res.get("auto_synthesized") else ""
                 rows.append(
                     {
                         "run_id": rid,
                         "name": f"{tool.removeprefix('fv_')}:{res.get('top_module') or res.get('miter_top') or ''}",
-                        "mode": f"{res.get('method', 'sec')} [{sem}]",
+                        "mode": f"{res.get('method', 'sec')} [{sem}]{auto_tag}",
                         "status": res.get("verdict", "UNKNOWN"),
                         "depth_or_time": f"{res.get('elapsed_sec', '-')}s"
                         + (f" (cex@{res['cex_frame']})" if res.get("cex_frame") is not None else ""),
+                    }
+                )
+            elif tool == "fv_run_synplify":
+                rows.append(
+                    {
+                        "run_id": rid,
+                        "name": f"synplify:{res.get('top', '')}",
+                        "mode": f"synplify ({res.get('mode', 'compile')})",
+                        "status": "PASS" if res.get("ok") else "ERROR",
+                        "depth_or_time": f"latches={res.get('inferred_latch_count', 0)}, "
+                        f"warnings={res.get('warning_count', 0)}, {res.get('elapsed_sec', '-')}s",
                     }
                 )
             elif tool == "fv_check_mutation":

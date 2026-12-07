@@ -64,6 +64,7 @@ class TestAI4FPVLocalE2E(unittest.TestCase):
             "fv_inspect_cex",
             "fv_run_sec_rtl",
             "fv_run_sec_netlist",
+            "fv_run_synplify",
             "fv_check_mutation",
             "fv_export_yosys_netlist",
             "fv_generate_report",
@@ -2136,6 +2137,100 @@ class TestAI4FPVLocalE2E(unittest.TestCase):
         )
         self.assertIn("`foo`", prompt_text)
         self.assertIn("fv_env_check", prompt_text)
+
+    def test_24_synplify_integration_and_auto_sec(self) -> None:
+        """Synplify Pro .prj generation, .srr parsing, graceful missing-tool handling,
+        and (when Synplify Pro + built-in SEC primitives are installed) full live E2E."""
+        from unittest import mock
+
+        from fpv_mcp import models_catalog, synplify_engine
+        from fpv_mcp.server import fv_run_synplify
+
+        # 1. Pure unit tests (always run, even without Synplify Pro installed)
+        prj = synplify_engine.build_synplify_prj(
+            [SYNC_FIFO],
+            "sync_fifo",
+            mode="synthesize",
+            technology="DEMO_TECH",
+            part="DEMO_PART",
+            package="PKG1",
+            speed_grade="-2",
+            defines=["FOO=1"],
+            params={"DEPTH": 4},
+        )
+        self.assertIn("set_option -technology DEMO_TECH", prj)
+        self.assertIn('set_option -hdl_define -set "FOO=1"', prj)
+        self.assertIn('set_option -hdl_param -set "DEPTH=4"', prj)
+        self.assertIn("set_option -disable_io_insertion 1", prj)
+        self.assertIn("project -run -bg", prj)
+
+        sample_srr = (
+            '@N: CG364 :"foo.sv":2:7:2:15|Synthesizing module foo in library work.\n'
+            '@N: CL134 :"foo.sv":30:4:30:12|Found RAM mem, depth=4, width=8\n'
+            '@W: CL118 :"foo.sv":17:8:17:9|Latch generated from always block for signal lat_q[7:0]\n'
+            '@W: MT529 :"foo.sv":11:4:11:12|Found inferred clock foo|clk which controls 8 sequential elements\n'
+            "Resource Usage Report\n"
+            "Register bits: 7 of 1000 (0%)\n"
+            "LUT4:           13\n"
+            "FD1P3IX:        7\n"
+            "Mapper successful!\n"
+        )
+        parsed = synplify_engine.parse_synplify_srr(sample_srr)
+        self.assertEqual(parsed["error_count"], 0)
+        self.assertEqual(parsed["warning_count"], 2)
+        self.assertEqual(parsed["inferred_latch_count"], 1)
+        self.assertEqual(len(parsed["inferred_rams"]), 1)
+        self.assertEqual(parsed["inferred_clocks"], ["foo|clk"])
+        self.assertEqual(parsed["register_bits"], 7)
+        self.assertEqual(parsed["resource_usage"], {"LUT4": 13, "FD1P3IX": 7})
+
+        with mock.patch.object(
+            synplify_engine,
+            "synplify_info",
+            return_value={"available": False, "bin": None, "env": "FPV_SYNPLIFY_BIN", "label": "Synplify Pro", "default_device": {}},
+        ):
+            missing = synplify_engine.run_synplify([SYNC_FIFO], "sync_fifo")
+            self.assertFalse(missing["ok"])
+            self.assertIn("FPV_SYNPLIFY_BIN", missing["error"])
+
+        # 2. Live E2E when Synplify Pro is configured and installed on this host
+        info = models_catalog.synplify_info()
+        if not (info["available"] and info.get("default_device", {}).get("technology")):
+            return
+
+        tmp = Path(tempfile.mkdtemp(prefix="ai4fpv_test_synp_"))
+        try:
+            # 2a. fv_analyze_design(run_synplify_check=True) catches a real latch via Synplify compile
+            lat_sv = tmp / "lat_dut.sv"
+            lat_sv.write_text(
+                "module lat_dut (input logic clk, input logic en, input logic [3:0] d, output logic [3:0] q);\n"
+                "  always_comb if (en) q = d;\n"
+                "endmodule\n",
+                encoding="utf-8",
+            )
+            ana = fv_analyze_design(files=[str(lat_sv)], top="lat_dut", run_synplify_check=True)
+            self.assertTrue(ana["ok"], ana)
+            self.assertTrue(ana["synplify"]["ok"], ana["synplify"])
+            self.assertGreaterEqual(ana["synplify"]["inferred_latch_count"], 1, ana["synplify"])
+            self.assertTrue(any(h["rule"] == "synplify_inferred_latch" for h in ana["semantic_hazards"]))
+
+            # 2b. fv_run_synplify(mode='synthesize') produces a real .vm netlist + resource counts
+            syn = fv_run_synplify(files=[SYNC_FIFO], top="sync_fifo", mode="synthesize", keep_vm=True)
+            self.assertTrue(syn["ok"], syn)
+            self.assertTrue(syn["vm_path"] and Path(syn["vm_path"]).is_file())
+            self.assertGreater(syn["resource_usage"].get("LUT4", 0), 0, syn["resource_usage"])
+            self.assertIn("run_id", syn)
+
+            # 2c. One-step auto-synthesized RTL-vs-netlist SEC (omitting synplify_vm_file)
+            if models_catalog.builtin_sec_primitive_files():
+                sec = fv_run_sec_netlist(rtl_files=[SYNC_FIFO], top_module="sync_fifo")
+                self.assertTrue(sec["ok"], sec)
+                self.assertEqual(sec["verdict"], "EQUIVALENT")
+                self.assertTrue(sec.get("auto_synthesized"))
+                self.assertGreater(sec["synplify_summary"]["resource_usage"].get("LUT4", 0), 0)
+        finally:
+            cleanup_all_retained()
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":

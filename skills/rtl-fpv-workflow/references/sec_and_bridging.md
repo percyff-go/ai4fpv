@@ -38,7 +38,10 @@ Record which option closed the semantic gap in `fv_generate_report(bridging_stat
 
 ## 4. RTL-vs-Synplify `.vm` Netlist SEC (`fv_run_sec_netlist`)
 
-`fv_run_sec_netlist` automates all three tricky steps (defaults to `method="auto"`):
+`fv_run_sec_netlist` automates all four steps (defaults to `method="auto"`):
+0. **Optional Automatic Synthesis (One-Step Hardware Bridge)**:
+   - When Synplify Pro is installed locally (`fv_env_check()["synplify"]["available"] == True`), you can **omit `synplify_vm_file`**: `fv_run_sec_netlist` automatically synthesizes `rtl_files` in an isolated temp workspace (`disable_io_insertion=True`), runs SEC against the resulting `.vm`, and returns `synplify_summary` (device, warnings, latches, resource usage, `generated_prj`).
+   - You can also call `fv_run_synplify(files=[...], top=..., mode="compile")` or `fv_analyze_design(..., run_synplify_check=True)` directly to run fast Synplify Pro compile/latch cross-checks without full mapping.
 1. **Primitive Coverage Audit (Fail-Fast)**:
    - Scans every cell instantiated in the `.vm` file (including IEEE 1364 escaped identifiers `\\escaped `) and compares against the built-in primitive models, when this edition includes them (`fv_list_models`), plus any `extra_prim_files`. Without built-in models every primitive must come from `extra_prim_files`.
    - **Gate-only models vs shared boundary stubs**: Pass `extra_prim_files` for gate-only primitive models (loaded with `-overwrite` on the gate side only), or pass `shared_stub_files` when replacing a complex hard macro / IP boundary on **BOTH** gold RTL and gate `.vm` simultaneously.

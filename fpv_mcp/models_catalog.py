@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 from dataclasses import asdict, dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -79,6 +80,58 @@ def vendor_library(config: FPVConfig = DEFAULT_CONFIG) -> Optional[dict[str, Opt
             if found:
                 break
     return {"label": spec.get("label"), "env": spec.get("env"), "dir": str(found) if found else None}
+
+
+def synplify_info(config: FPVConfig = DEFAULT_CONFIG) -> dict[str, Any]:
+    """Locate an installed Synplify Pro batch executable (`synpwrap` / `synbatch`) and default device, if any."""
+    spec = _load(str(config.models_root)).get("synplify")
+    spec_dict = spec if isinstance(spec, dict) else {}
+    env_var = str(spec_dict.get("env") or "FPV_SYNPLIFY_BIN")
+    default_device = (
+        dict(spec_dict.get("default_device"))
+        if isinstance(spec_dict.get("default_device"), dict)
+        else {}
+    )
+
+    found: Optional[Path] = None
+    source: Optional[str] = None
+    env_bin = os.environ.get(env_var)
+    if env_bin:
+        p = Path(env_bin)
+        if p.is_file():
+            found = p
+            source = env_var
+    else:
+        bin_rel = spec_dict.get("bin_rel")
+        if bin_rel:
+            sub = Path(str(bin_rel))
+            for root in (Path(r) for r in spec_dict.get("roots", [])):
+                if not root.exists():
+                    continue
+                candidates = [root / sub] + [
+                    child / sub for child in sorted((c for c in root.iterdir() if c.is_dir()), reverse=True)
+                ]
+                hit = next((c for c in candidates if c.is_file()), None)
+                if hit:
+                    found = hit
+                    source = "catalog"
+                    break
+        if found is None:
+            for name in ("synpwrap", "synbatch"):
+                w = shutil.which(name)
+                if w:
+                    found = Path(w)
+                    source = "PATH"
+                    break
+
+    return {
+        "available": found is not None,
+        "bin": str(found) if found else None,
+        "source": source,
+        "env": env_var,
+        "label": spec_dict.get("label") or "Synplify Pro",
+        "default_device": default_device,
+    }
 
 
 def hard_macro_regex(config: FPVConfig = DEFAULT_CONFIG) -> "re.Pattern[str]":

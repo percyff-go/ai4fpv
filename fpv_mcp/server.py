@@ -14,13 +14,14 @@ import anyio
 import anyio.to_thread
 
 from .config import DEFAULT_CONFIG, OSS_CAD_SETUP_HINT, PACKAGE_ROOT
-from .models_catalog import list_models, vendor_library
+from .models_catalog import list_models, synplify_info, vendor_library
 from .mutation_engine import check_mutation_coverage, check_targeted_mutations
 from .remote import check_ssh_host
 from .run_registry import DEFAULT_REGISTRY
 from .runner import CURRENT_CONTROL, RunControl, cleanup_all_retained, run_command
 from .sby_engine import _parse_sby_output, condense_sby_log, prove_per_property, run_sby
 from .sec_engine import run_sec_netlist, run_sec_rtl
+from .synplify_engine import run_synplify
 from .vcd_cex import inspect_cex
 from .yosys_utils import analyze_design, export_yosys_netlist
 
@@ -115,6 +116,7 @@ def fv_env_check(check_remote: bool = False, ssh_host: Optional[str] = None) -> 
         "oss_cad_dir": str(cfg.oss_cad_dir) if cfg.oss_cad_dir else None,
         "slang_plugin_available": cfg.has_slang_plugin(),
         "vendor_library": vendor_library(cfg),
+        "synplify": synplify_info(cfg),
         "yosys_version": yosys_ver,
         "sby_version": sby_ver,
         "max_local_workers": cfg.max_local_workers,
@@ -161,6 +163,9 @@ def fv_analyze_design(
     params: Optional[dict[str, Any]] = None,
     timeout_sec: int = 120,
     aux_files: Optional[list[str]] = None,
+    run_synplify_check: bool = False,
+    synplify_top: Optional[str] = None,
+    synplify_files: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     """
     Elaborate RTL + formal harness to inspect state complexity (FF/memory leaderboard),
@@ -168,8 +173,11 @@ def fv_analyze_design(
     Yosys-vs-Synplify-vs-Questa silent semantic-divergence hazards.
     aux_files (.mem/.hex/.dat ROM tables read by $readmemh/$readmemb) are staged into the
     working directory without being passed to the HDL frontend.
+    Set run_synplify_check=True (when Synplify Pro is installed locally; check fv_env_check)
+    to also run a fast Synplify Pro compile cross-check on the DUT (pass synplify_files/synplify_top
+    if `files`/`top` include a formal harness wrapper) to catch real synthesis latches and warnings.
     """
-    return analyze_design(
+    res = analyze_design(
         files=files,
         top=top,
         frontend=frontend,
@@ -180,6 +188,109 @@ def fv_analyze_design(
         timeout_sec=timeout_sec,
         config=DEFAULT_CONFIG,
     )
+    if run_synplify_check:
+        syn = run_synplify(
+            files=synplify_files or files,
+            top=synplify_top or top,
+            mode="compile",
+            defines=defines,
+            include_dirs=include_dirs,
+            params=params,
+            aux_files=aux_files,
+            timeout_sec=max(timeout_sec, 120),
+            config=DEFAULT_CONFIG,
+        )
+        res["synplify"] = {
+            k: syn[k]
+            for k in (
+                "ok",
+                "top",
+                "device",
+                "elapsed_sec",
+                "error_count",
+                "warning_count",
+                "errors",
+                "warnings",
+                "inferred_latch_count",
+                "inferred_latches",
+                "inferred_rams",
+                "inferred_clocks",
+                "error",
+            )
+            if k in syn
+        }
+        if syn.get("inferred_latch_count", 0) > 0:
+            res.setdefault("semantic_hazards", []).append(
+                {
+                    "rule": "synplify_inferred_latch",
+                    "severity": "high",
+                    "file": syn["inferred_latches"][0].get("file", ""),
+                    "line": syn["inferred_latches"][0].get("line", 0),
+                    "snippet": syn["inferred_latches"][0].get("code", ""),
+                    "message": (
+                        f"Synplify Pro compile inferred {syn['inferred_latch_count']} latch(es): "
+                        + syn["inferred_latches"][0].get("message", "")
+                    ),
+                }
+            )
+    return res
+
+
+@_cancellable_tool
+def fv_run_synplify(
+    files: list[str],
+    top: str,
+    mode: str = "compile",
+    defines: Optional[list[str]] = None,
+    include_dirs: Optional[list[str]] = None,
+    params: Optional[dict[str, Any]] = None,
+    aux_files: Optional[list[str]] = None,
+    technology: Optional[str] = None,
+    part: Optional[str] = None,
+    package: Optional[str] = None,
+    speed_grade: Optional[str] = None,
+    disable_io_insertion: bool = True,
+    output_vm_path: Optional[str] = None,
+    keep_vm: bool = True,
+    timeout_sec: int = 300,
+) -> dict[str, Any]:
+    """
+    Run Synplify Pro in an isolated workspace for RTL synthesis cross-checking or `.vm` netlist generation.
+      - mode='compile' (default, fast): RTL compile + premap diagnostics (inferred latches, RAMs,
+        inferred clocks, real synthesis warnings/errors) without full place-and-route mapping.
+      - mode='synthesize': full synthesis producing a `.vm` gate-level netlist (`vm_path`, directly
+        usable by `fv_run_sec_netlist`) and primitive resource usage counts.
+    Requires Synplify Pro installed locally (auto-discovered via models/catalog.json or FPV_SYNPLIFY_BIN;
+    check `fv_env_check()['synplify']`). Pass DUT RTL files only (not the formal harness).
+    """
+    res = run_synplify(
+        files=files,
+        top=top,
+        mode=mode,
+        defines=defines,
+        include_dirs=include_dirs,
+        params=params,
+        aux_files=aux_files,
+        technology=technology,
+        part=part,
+        package=package,
+        speed_grade=speed_grade,
+        disable_io_insertion=disable_io_insertion,
+        output_vm_path=output_vm_path,
+        keep_vm=keep_vm,
+        timeout_sec=timeout_sec,
+        control=CURRENT_CONTROL.get(),
+        config=DEFAULT_CONFIG,
+    )
+    res.update(
+        DEFAULT_REGISTRY.record(
+            "fv_run_synplify",
+            result=res,
+            input_files=[*files, *(aux_files or [])],
+            config=DEFAULT_CONFIG,
+        )
+    )
+    return res
 
 
 @_cancellable_tool
@@ -800,8 +911,8 @@ def fv_run_sec_rtl(
 @_cancellable_tool
 def fv_run_sec_netlist(
     rtl_files: list[str],
-    synplify_vm_file: str,
-    top_module: str,
+    synplify_vm_file: Optional[str] = None,
+    top_module: str = "",
     extra_prim_files: Optional[list[str]] = None,
     shared_stub_files: Optional[list[str]] = None,
     use_builtin_prims: bool = True,
@@ -825,10 +936,16 @@ def fv_run_sec_netlist(
     keep_traces: bool = True,
     seq_depth: int = 4,
     induct_steps: int = 10,
+    technology: Optional[str] = None,
+    part: Optional[str] = None,
+    package: Optional[str] = None,
+    speed_grade: Optional[str] = None,
     timeout_sec: int = 300,
 ) -> dict[str, Any]:
     """
     Run RTL-vs-Synplify (.vm) netlist SEC.
+    Omit `synplify_vm_file` (when Synplify Pro is installed locally; check `fv_env_check()['synplify']`)
+    to automatically synthesize `rtl_files` into a temporary `.vm` netlist and prove equivalence in one step.
     Automatically audits netlist primitives against the built-in primitive models (when this edition
     has them, see fv_list_models) plus `extra_prim_files`, converts Synplify INIT*/INJECT
     string attributes (prep_vm), parses the .vm gate netlist via Yosys native Verilog (never read_slang),
@@ -862,10 +979,16 @@ def fv_run_sec_netlist(
         keep_traces=keep_traces,
         seq_depth=seq_depth,
         induct_steps=induct_steps,
+        technology=technology,
+        part=part,
+        package=package,
+        speed_grade=speed_grade,
         timeout_sec=timeout_sec,
         config=DEFAULT_CONFIG,
     )
-    in_files = [*rtl_files, synplify_vm_file, *(extra_prim_files or []), *(shared_stub_files or [])]
+    in_files = [*rtl_files, *(extra_prim_files or []), *(shared_stub_files or [])]
+    if synplify_vm_file:
+        in_files.append(synplify_vm_file)
     if miter_file:
         in_files.append(miter_file)
     res.update(DEFAULT_REGISTRY.record("fv_run_sec_netlist", result=res, input_files=in_files, config=DEFAULT_CONFIG))
