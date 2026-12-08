@@ -1790,8 +1790,21 @@ class TestAI4FPVLocalE2E(unittest.TestCase):
             self.assertIn("vcd off", r1["generated_sby"])
             self.assertTrue(r1.get("generated_sby_sha"))
             self.assertEqual(len(r1["trace_files"]), 1)
-            vcd_head = Path(r1["trace_files"][0]).read_text(encoding="utf-8", errors="replace")[:300]
+            vcd_p = Path(r1["trace_files"][0])
+            vcd_head = vcd_p.read_text(encoding="utf-8", errors="replace")[:300]
             self.assertIn("$version Yosys", vcd_head)
+            self.assertIn("$timescale 1ns $end", vcd_head)
+            self.assertLess(vcd_head.index("$timescale 1ns $end"), vcd_head.index("$scope"))
+            # Idempotent: calling _ensure_vcd_timescale again must not duplicate $timescale
+            self.assertFalse(sby_engine._ensure_vcd_timescale(vcd_p))
+            if shutil.which("vcd2wlf"):
+                import subprocess
+
+                wlf_p = tmp / "check_fast_vcd.wlf"
+                conv = subprocess.run(["vcd2wlf", str(vcd_p), str(wlf_p)], capture_output=True, text=True, timeout=30)
+                self.assertEqual(conv.returncode, 0, f"vcd2wlf rejected replayed VCD: {conv.stderr}")
+                self.assertTrue(wlf_p.is_file() and wlf_p.stat().st_size > 0)
+                wlf_p.unlink(missing_ok=True)
 
             # Second identical run deduplicates generated_sby
             r2 = fv_run_sby(

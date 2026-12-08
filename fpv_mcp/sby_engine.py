@@ -537,6 +537,51 @@ def generate_sby_text(
     return resolved_fe, sby_text
 
 
+def _ensure_vcd_timescale(vcd_path: Path, timescale: str = "1ns") -> bool:
+    """
+    Ensure a VCD file declares `$timescale` before its first `$scope`/`$var`/`$enddefinitions`.
+
+    `yosys sim -vcd` omits `$timescale`, which GTKWave tolerates but strict simulators such as
+    QuestaSim `vcd2wlf` reject with: `FATAL: scope encountered but timescale has not been set`.
+    Streams the remainder of the file so multi-MB traces stay low-memory; returns True if patched.
+    """
+    if not vcd_path.is_file():
+        return False
+    prefix_lines: list[bytes] = []
+    insert_before: Optional[bytes] = None
+    with vcd_path.open("rb") as fh:
+        for _ in range(128):
+            line = fh.readline()
+            if not line:
+                break
+            stripped = line.lstrip()
+            if stripped.startswith(b"$timescale"):
+                return False
+            if stripped.startswith((b"$scope", b"$var", b"$enddefinitions")):
+                insert_before = line
+                rest_pos = fh.tell()
+                break
+            prefix_lines.append(line)
+        else:
+            return False
+    if insert_before is None:
+        return False
+
+    tmp_path = vcd_path.with_suffix(vcd_path.suffix + ".ts_tmp")
+    try:
+        with vcd_path.open("rb") as src, tmp_path.open("wb") as dst:
+            for pl in prefix_lines:
+                dst.write(pl)
+            dst.write(f"$timescale {timescale} $end\n".encode("ascii"))
+            dst.write(insert_before)
+            src.seek(rest_pos)
+            shutil.copyfileobj(src, dst, length=256 * 1024)
+        tmp_path.replace(vcd_path)
+        return True
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
 def _replay_yw_traces(
     out_dir: Path,
     top: str,
@@ -579,6 +624,8 @@ def _replay_yw_traces(
             err = (sr.stderr or sr.stdout).strip().splitlines()
             detail = err[-1] if err else f"rc={sr.returncode}"
             replay_warnings.append(f"Fast VCD replay failed for {yw.name} ({detail}); no VCD generated for it.")
+        else:
+            _ensure_vcd_timescale(vcd)
     return replay_warnings
 
 
@@ -844,12 +891,15 @@ def run_sby(
             if target == "testhost":
                 final_traces = traces
                 trace_dir = Path(traces[0]).parent
+                for t in final_traces:
+                    _ensure_vcd_timescale(Path(t))
             else:
                 trace_dir = retain_artifact_dir(create_isolated_workdir("ai4fpv_cex_"))
                 for t in traces:
                     src_t = Path(t)
                     dst_t = trace_dir / src_t.name
                     shutil.copy2(src_t, dst_t)
+                    _ensure_vcd_timescale(dst_t)
                     final_traces.append(str(dst_t))
 
         # For any non-PASS run with keep_traces=True (local or remote), save full raw log next to traces.
