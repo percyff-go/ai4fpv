@@ -16,8 +16,10 @@ import datetime as _dt
 import hashlib
 import json
 import os
+import re
 import shutil
 import threading
+import uuid
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
@@ -88,6 +90,34 @@ def compute_input_digest(entries: Sequence[dict[str, str]]) -> Optional[str]:
     return h.hexdigest()[:16]
 
 
+def diff_input_snapshots(
+    before: Sequence[dict[str, str]],
+    after: Sequence[dict[str, str]],
+) -> list[dict[str, Any]]:
+    """Compare pre-run and post-run file snapshots; return entries that changed, disappeared, or appeared."""
+    b_map = {os.path.normcase(e["path"]): e for e in before}
+    a_map = {os.path.normcase(e["path"]): e for e in after}
+    all_keys = sorted(set(b_map) | set(a_map))
+    if not all_keys:
+        return []
+    shown = {k: (b_map[k]["path"] if k in b_map else a_map[k]["path"]) for k in all_keys}
+    names = display_names(list(shown.values()))
+    diffs: list[dict[str, Any]] = []
+    for k in all_keys:
+        b_sha = b_map[k]["sha"] if k in b_map else None
+        a_sha = a_map[k]["sha"] if k in a_map else None
+        if b_sha != a_sha:
+            diffs.append(
+                {
+                    "file": names[shown[k]],
+                    "path": shown[k],
+                    "before_sha": b_sha,
+                    "after_sha": a_sha,
+                }
+            )
+    return diffs
+
+
 def _norm_config(params: Optional[dict[str, Any]], defines: Optional[Sequence[str]]) -> tuple[tuple[tuple[str, str], ...], tuple[str, ...]]:
     norm_params = tuple(sorted((str(k), str(v)) for k, v in (params or {}).items()))
     norm_defines = tuple(sorted({str(d).strip() for d in (defines or ()) if str(d).strip()}))
@@ -104,13 +134,81 @@ def _sby_status_label(res: dict[str, Any]) -> str:
     return f"{status} (expected: {expected})" if met else f"{status} (UNEXPECTED: task declared expect {expected})"
 
 
-class RunRegistry:
-    """Thread-safe in-memory store of real MCP verification tool invocations."""
+_RUN_SEQ_RE = re.compile(r"^run_(?:[0-9a-f]+_)?(\d+)_")
 
-    def __init__(self) -> None:
+
+def _load_records_from_file(path: Path) -> list[dict[str, Any]]:
+    """Load run records from either an exported `evidence_manifest.json` or a JSONL registry file."""
+    text = path.read_text(encoding="utf-8")
+    stripped = text.strip()
+    if not stripped:
+        return []
+    if stripped.startswith("{"):
+        try:
+            data = json.loads(stripped)
+            if isinstance(data, dict) and isinstance(data.get("runs"), list):
+                return [r for r in data["runs"] if isinstance(r, dict) and r.get("run_id")]
+            if isinstance(data, dict) and data.get("run_id"):
+                return [data]
+        except ValueError:
+            pass
+    out: list[dict[str, Any]] = []
+    for ln in text.splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and obj.get("run_id"):
+            out.append(obj)
+    return out
+
+
+class RunRegistry:
+    """Thread-safe store of real MCP verification tool invocations.
+
+    Stays purely in-memory by default (zero local disk writes). Set `persist_path` (or env
+    `FPV_REGISTRY_PATH` for the default singleton) to append records to a JSONL file so runs
+    survive server restarts.
+    """
+
+    def __init__(self, persist_path: Optional[str | Path] = None) -> None:
         self._lock = threading.Lock()
         self._seq = 0
+        self._session_tag = uuid.uuid4().hex[:4]
         self._records: dict[str, dict[str, Any]] = {}
+        self._persist_path: Optional[Path] = Path(persist_path).expanduser().resolve() if persist_path else None
+        if self._persist_path is not None and self._persist_path.is_file():
+            self._load_from_disk(self._persist_path)
+
+    @property
+    def persist_path(self) -> Optional[Path]:
+        return self._persist_path
+
+    def _load_from_disk(self, path: Path) -> None:
+        try:
+            recs = _load_records_from_file(path)
+        except OSError:
+            return
+        for rec in recs:
+            rid = str(rec["run_id"])
+            self._records[rid] = rec
+            m = _RUN_SEQ_RE.match(rid)
+            if m:
+                self._seq = max(self._seq, int(m.group(1)))
+
+    def _append_disk(self, rec: dict[str, Any]) -> None:
+        if self._persist_path is None:
+            return
+        try:
+            self._persist_path.parent.mkdir(parents=True, exist_ok=True)
+            with self._persist_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                fh.flush()
+        except OSError:
+            pass
 
     def record(
         self,
@@ -118,17 +216,37 @@ class RunRegistry:
         *,
         result: dict[str, Any],
         input_files: Sequence[str | Path] = (),
+        pre_input_files: Optional[Sequence[dict[str, str]]] = None,
         metadata: Optional[dict[str, Any]] = None,
         config: FPVConfig = DEFAULT_CONFIG,
     ) -> dict[str, Any]:
         with self._lock:
             self._seq += 1
             short_tool = tool.removeprefix("fv_")
-            run_id = f"run_{self._seq:04d}_{short_tool}"
-            entries = hash_input_paths(input_files)
+            run_id = f"run_{self._session_tag}_{self._seq:04d}_{short_tool}"
+            if pre_input_files is not None:
+                entries = [dict(e) for e in pre_input_files]
+                post_entries = hash_input_paths(input_files)
+                modified_during_run = diff_input_snapshots(entries, post_entries)
+            else:
+                entries = hash_input_paths(input_files)
+                modified_during_run = []
             names = display_names([e["path"] for e in entries])
             digest = compute_input_digest(entries)
-            rec = {
+
+            if modified_during_run:
+                changed_desc = ", ".join(
+                    f"{d['file']} ({d['before_sha'] or 'missing'} -> {d['after_sha'] or 'deleted'})"
+                    for d in modified_during_run
+                )
+                warn = (
+                    f"INVALID EVIDENCE: input file(s) changed while `{tool}` was running: {changed_desc}. "
+                    "The recorded input_digest reflects the pre-run snapshot; do not cite this run for "
+                    "the post-edit files — re-run after edits finish."
+                )
+                result.setdefault("warnings", []).append(warn)
+
+            rec: dict[str, Any] = {
                 "run_id": run_id,
                 "tool": tool,
                 "timestamp_utc": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -136,21 +254,32 @@ class RunRegistry:
                 "input_files": entries,
                 "input_hashes": {names[e["path"]]: e["sha"] for e in entries},
                 "input_digest": digest,
+                "inputs_modified_during_run": bool(modified_during_run),
+                "valid_evidence": not bool(modified_during_run),
                 "metadata": copy.deepcopy(metadata or {}),
                 "result": copy.deepcopy(result),
             }
+            if modified_during_run:
+                rec["inputs_modified_details"] = modified_during_run
             self._records[run_id] = rec
-            return {
+            self._append_disk(rec)
+            out: dict[str, Any] = {
                 "run_id": run_id,
                 "input_digest": digest,
                 "input_file_count": len(entries),
             }
+            if modified_during_run:
+                out["inputs_modified_during_run"] = True
+                out["inputs_modified_details"] = modified_during_run
+                out["valid_evidence"] = False
+            return out
 
     def append_warning(self, run_id: str, warning: str) -> None:
         with self._lock:
             rec = self._records.get(run_id)
             if rec is not None:
                 rec["result"].setdefault("warnings", []).append(warning)
+                self._append_disk(rec)
 
     def prior_cover_summary(
         self,
@@ -160,7 +289,7 @@ class RunRegistry:
         params: Optional[dict[str, Any]] = None,
         defines: Optional[Sequence[str]] = None,
     ) -> dict[str, Any]:
-        """Check whether this session already recorded a `mode='cover'` PASS on the same inputs."""
+        """Check whether this session already recorded a valid `mode='cover'` PASS on the same inputs."""
         if not input_digest:
             return {"any_cover_pass": False, "same_config_max_cover_step": None}
         want_cfg = _norm_config(params, defines)
@@ -168,6 +297,8 @@ class RunRegistry:
         same_cfg_max: Optional[int] = None
         with self._lock:
             for rec in self._records.values():
+                if rec.get("inputs_modified_during_run"):
+                    continue
                 if rec.get("tool") != "fv_run_sby" or rec.get("input_digest") != input_digest:
                     continue
                 res = rec.get("result") or {}
@@ -192,18 +323,52 @@ class RunRegistry:
         with self._lock:
             return list(self._records.keys())
 
-    def summarize_for_report(self, run_ids: Sequence[str]) -> dict[str, Any]:
-        """Extract report rows, cover depth, mutation & SEC facts from recorded runs."""
+    def summarize_for_report(
+        self,
+        run_ids: Sequence[str],
+        *,
+        prior_manifests: Optional[Sequence[str | Path]] = None,
+    ) -> dict[str, Any]:
+        """Extract report rows, cover depth, mutation & SEC facts from recorded runs (and optional prior manifests)."""
+        external: dict[str, dict[str, Any]] = {}
+        for mf in prior_manifests or ():
+            mp = Path(mf).resolve()
+            if not mp.is_file():
+                raise FileNotFoundError(f"Prior manifest file not found: {mp}")
+            for rec in _load_records_from_file(mp):
+                rid = str(rec["run_id"])
+                if rid in external and external[rid].get("input_digest") != rec.get("input_digest"):
+                    raise ValueError(
+                        f"Conflicting records for run_id '{rid}' across prior_manifests; specify unambiguous manifests."
+                    )
+                external[rid] = rec
+
         missing = []
         records: list[dict[str, Any]] = []
+        restored_run_ids: list[str] = []
         for rid in run_ids:
             rec = self.get(rid)
+            if rec is not None and rid in external:
+                ext = external[rid]
+                if (
+                    ext.get("input_digest") != rec.get("input_digest")
+                    or ext.get("timestamp_utc") != rec.get("timestamp_utc")
+                ):
+                    raise ValueError(
+                        f"run_id '{rid}' exists in both the current session and prior_manifests with different content."
+                    )
+            if rec is None and rid in external:
+                rec = copy.deepcopy(external[rid])
+                restored_run_ids.append(rid)
             if rec is None:
                 missing.append(rid)
             else:
                 records.append(rec)
         if missing:
-            raise KeyError(f"Unknown run_id(s) not found in current MCP session registry: {missing}")
+            raise KeyError(
+                f"Unknown run_id(s) not found in current MCP session registry"
+                f"{' or prior_manifests' if prior_manifests else ''}: {missing}"
+            )
 
         rows: list[dict[str, Any]] = []
         frontends: list[str] = []
@@ -211,6 +376,7 @@ class RunRegistry:
         mutation_notes: list[str] = []
         trace_paths: list[str] = []
         trace_entries: list[dict[str, str]] = []
+        invalid_runs: list[dict[str, Any]] = []
         # Per input file (by path): every digest seen, and which runs saw it. A file with more than
         # one digest was edited between the listed runs, so those runs checked different designs.
         versions: dict[str, dict[str, list[str]]] = {}
@@ -220,6 +386,16 @@ class RunRegistry:
             rid = rec["run_id"]
             tool = rec["tool"]
             res = rec["result"]
+            is_invalid = bool(rec.get("inputs_modified_during_run"))
+            inv_suffix = " [INVALID: inputs modified during run]" if is_invalid else ""
+            if is_invalid:
+                invalid_runs.append(
+                    {
+                        "run_id": rid,
+                        "tool": tool,
+                        "modified_files": rec.get("inputs_modified_details", []),
+                    }
+                )
             for entry in rec.get("input_files", []):
                 key = os.path.normcase(entry["path"])
                 shown_path.setdefault(key, entry["path"])
@@ -234,7 +410,7 @@ class RunRegistry:
 
             if tool == "fv_run_sby":
                 mode = res.get("mode", "sby")
-                if mode == "cover" and res.get("max_cover_step") is not None:
+                if mode == "cover" and not is_invalid and res.get("max_cover_step") is not None:
                     mcs = int(res["max_cover_step"])
                     max_cover_step = mcs if max_cover_step is None else max(max_cover_step, mcs)
                 rows.append(
@@ -242,8 +418,9 @@ class RunRegistry:
                         "run_id": rid,
                         "name": f"sby:{mode} ({res.get('engine', '')})",
                         "mode": mode,
-                        "status": _sby_status_label(res),
+                        "status": _sby_status_label(res) + inv_suffix,
                         "depth_or_time": f"depth={res.get('depth', '-')}, {res.get('elapsed_sec', '-')}s",
+                        "is_property": False,
                     }
                 )
             elif tool == "fv_prove_per_property":
@@ -255,9 +432,10 @@ class RunRegistry:
                             "src": p.get("src"),
                             "mode": p.get("engine_used", "abc pdr")
                             + (" (proved assertions as constraints)" if p.get("reuse_round") else ""),
-                            "status": p.get("verdict", "UNKNOWN"),
+                            "status": p.get("verdict", "UNKNOWN") + inv_suffix,
                             "depth_or_time": f"{p.get('elapsed_sec', '-')}s"
                             + (f" (cex@{p['cex_frame']})" if p.get("cex_frame") is not None else ""),
+                            "is_property": True,
                         }
                     )
             elif tool == "fv_verify_certificate":
@@ -270,8 +448,9 @@ class RunRegistry:
                         "src": res.get("src"),
                         "mode": f"certificate `{res.get('invariant', '?')}` + {len(res.get('step_lemmas') or [])} "
                         f"step lemma(s), {res.get('solver', 'smt')}",
-                        "status": status + (f" (at: {detail})" if detail and status != "PROVED" else ""),
+                        "status": status + (f" (at: {detail})" if detail and status != "PROVED" else "") + inv_suffix,
                         "depth_or_time": f"warmup={res.get('warmup', '-')}, {res.get('elapsed_sec', '-')}s",
+                        "is_property": True,
                     }
                 )
             elif tool in ("fv_run_sec_rtl", "fv_run_sec_netlist"):
@@ -282,9 +461,10 @@ class RunRegistry:
                         "run_id": rid,
                         "name": f"{tool.removeprefix('fv_')}:{res.get('top_module') or res.get('miter_top') or ''}",
                         "mode": f"{res.get('method', 'sec')} [{sem}]{auto_tag}",
-                        "status": res.get("verdict", "UNKNOWN"),
+                        "status": res.get("verdict", "UNKNOWN") + inv_suffix,
                         "depth_or_time": f"{res.get('elapsed_sec', '-')}s"
                         + (f" (cex@{res['cex_frame']})" if res.get("cex_frame") is not None else ""),
+                        "is_property": False,
                     }
                 )
             elif tool == "fv_run_synplify":
@@ -293,9 +473,10 @@ class RunRegistry:
                         "run_id": rid,
                         "name": f"synplify:{res.get('top', '')}",
                         "mode": f"synplify ({res.get('mode', 'compile')})",
-                        "status": "PASS" if res.get("ok") else "ERROR",
+                        "status": ("PASS" if res.get("ok") else "ERROR") + inv_suffix,
                         "depth_or_time": f"latches={res.get('inferred_latch_count', 0)}, "
                         f"warnings={res.get('warning_count', 0)}, {res.get('elapsed_sec', '-')}s",
+                        "is_property": False,
                     }
                 )
             elif tool == "fv_check_mutation":
@@ -303,28 +484,32 @@ class RunRegistry:
                     mutation_notes.append(
                         f"[{rid}] random: caught={res.get('caught')}/{res.get('sampled_mutations')} "
                         f"({res.get('detection_rate_pct')}%, baseline={res.get('baseline_status', res.get('verdict'))})"
+                        + (" [INVALID]" if is_invalid else "")
                     )
                     rows.append(
                         {
                             "run_id": rid,
                             "name": f"mutation:random({res.get('target_module', '')})",
                             "mode": f"abc bmc3 (depth={res.get('bmc_depth', '-')})",
-                            "status": res.get("verdict") or f"{res.get('detection_rate_pct', 0)}%",
+                            "status": (res.get("verdict") or f"{res.get('detection_rate_pct', 0)}%") + inv_suffix,
                             "depth_or_time": f"caught={res.get('caught')}, escaped={res.get('escaped')}",
+                            "is_property": False,
                         }
                     )
                 else:
                     mutation_notes.append(
                         f"[{rid}] targeted: caught={res.get('caught')}/{res.get('total_mutations')} "
                         f"(ok={res.get('ok')}, baseline={res.get('baseline_status', res.get('verdict'))})"
+                        + (" [INVALID]" if is_invalid else "")
                     )
                     rows.append(
                         {
                             "run_id": rid,
                             "name": "mutation:targeted",
                             "mode": "sby",
-                            "status": "PASS" if res.get("ok") else (res.get("verdict") or "FAIL"),
+                            "status": ("PASS" if res.get("ok") else (res.get("verdict") or "FAIL")) + inv_suffix,
                             "depth_or_time": f"caught={res.get('caught')}/{res.get('total_mutations')}",
+                            "is_property": False,
                         }
                     )
 
@@ -351,17 +536,25 @@ class RunRegistry:
             "mutation_summary": "; ".join(mutation_notes) if mutation_notes else None,
             "input_hashes": all_hashes,
             "input_drift": input_drift,
+            "invalid_runs": invalid_runs,
+            "restored_run_ids": restored_run_ids,
             "trace_paths": trace_paths,
             "trace_entries": trace_entries,
         }
 
-    def export_evidence(self, run_ids: Sequence[str], evidence_dir: str | Path) -> dict[str, Any]:
+    def export_evidence(
+        self,
+        run_ids: Sequence[str],
+        evidence_dir: str | Path,
+        *,
+        prior_manifests: Optional[Sequence[str | Path]] = None,
+    ) -> dict[str, Any]:
         """Explicitly persist run JSON snapshots & available trace files to a user-chosen directory.
 
         Traces are organized into per-run subdirectories (`<evidence_dir>/<run_id>/<filename>`) so
         multiple runs producing identically named files (e.g., `trace0.vcd`) never overwrite each other.
         """
-        summary = self.summarize_for_report(run_ids)
+        summary = self.summarize_for_report(run_ids, prior_manifests=prior_manifests)
         dst_dir = Path(evidence_dir).resolve()
         dst_dir.mkdir(parents=True, exist_ok=True)
         copied_traces: list[str] = []
@@ -392,6 +585,7 @@ class RunRegistry:
                     "run_ids": list(run_ids),
                     "input_hashes": summary["input_hashes"],
                     "input_drift": summary["input_drift"],
+                    "invalid_runs": summary["invalid_runs"],
                     "exported_traces": exported_traces,
                     "runs": summary["records"],
                 },
@@ -409,4 +603,4 @@ class RunRegistry:
         }
 
 
-DEFAULT_REGISTRY = RunRegistry()
+DEFAULT_REGISTRY = RunRegistry(persist_path=os.environ.get("FPV_REGISTRY_PATH") or None)

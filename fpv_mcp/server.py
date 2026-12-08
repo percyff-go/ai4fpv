@@ -17,7 +17,7 @@ from .config import DEFAULT_CONFIG, OSS_CAD_SETUP_HINT, PACKAGE_ROOT
 from .models_catalog import list_models, synplify_info, vendor_library
 from .mutation_engine import check_mutation_coverage, check_targeted_mutations
 from .remote import check_ssh_host
-from .run_registry import DEFAULT_REGISTRY
+from .run_registry import DEFAULT_REGISTRY, hash_input_paths
 from .runner import CURRENT_CONTROL, RunControl, cleanup_all_retained, run_command
 from .sby_engine import _parse_sby_output, condense_sby_log, prove_per_property, run_sby
 from .sec_engine import run_sec_netlist, run_sec_rtl
@@ -263,6 +263,8 @@ def fv_run_synplify(
     Requires Synplify Pro installed locally (auto-discovered via models/catalog.json or FPV_SYNPLIFY_BIN;
     check `fv_env_check()['synplify']`). Pass DUT RTL files only (not the formal harness).
     """
+    in_files = [*files, *(aux_files or [])]
+    pre_entries = hash_input_paths(in_files)
     res = run_synplify(
         files=files,
         top=top,
@@ -286,7 +288,8 @@ def fv_run_synplify(
         DEFAULT_REGISTRY.record(
             "fv_run_synplify",
             result=res,
-            input_files=[*files, *(aux_files or [])],
+            input_files=in_files,
+            pre_input_files=pre_entries,
             config=DEFAULT_CONFIG,
         )
     )
@@ -396,11 +399,13 @@ def fv_run_sby(
     }
 
     def _run(control: Optional[RunControl] = None) -> dict[str, Any]:
+        pre_entries = hash_input_paths(in_files)
         res = run_sby(**kwargs, control=control)
         rec_info = DEFAULT_REGISTRY.record(
             "fv_run_sby",
             result=res,
             input_files=in_files,
+            pre_input_files=pre_entries,
             metadata=run_meta,
             config=DEFAULT_CONFIG,
         )
@@ -686,6 +691,8 @@ def fv_prove_per_property(
         fb: Any = ("rIC3", "abc dprove", "pono ic3bits") if DEFAULT_CONFIG.has_tool("rIC3") else ("abc dprove", "pono ic3bits")
     else:
         fb = fallback_engines
+    in_files = [*files, *(aux_files or [])]
+    pre_entries = hash_input_paths(in_files)
     res = prove_per_property(
         files=files,
         top=top,
@@ -710,7 +717,8 @@ def fv_prove_per_property(
         DEFAULT_REGISTRY.record(
             "fv_prove_per_property",
             result=res,
-            input_files=[*files, *(aux_files or [])],
+            input_files=in_files,
+            pre_input_files=pre_entries,
             config=DEFAULT_CONFIG,
         )
     )
@@ -764,6 +772,8 @@ def fv_verify_certificate(
     """
     from .certificate_engine import verify_certificate
 
+    in_files = [*files, *(aux_files or []), certificate_file]
+    pre_entries = hash_input_paths(in_files)
     res = verify_certificate(
         files=files,
         top=top,
@@ -789,7 +799,8 @@ def fv_verify_certificate(
         DEFAULT_REGISTRY.record(
             "fv_verify_certificate",
             result=res,
-            input_files=[*files, *(aux_files or []), certificate_file],
+            input_files=in_files,
+            pre_input_files=pre_entries,
             config=DEFAULT_CONFIG,
         )
     )
@@ -874,6 +885,10 @@ def fv_run_sec_rtl(
     use 'miter_dprove' with a custom miter for latency-shifted edits.
     When keep_traces=True and NOT_EQUIVALENT, automatically dumps a readable CEX VCD for fv_inspect_cex.
     """
+    in_files = [*gold_files, *gate_files]
+    if miter_file:
+        in_files.append(miter_file)
+    pre_entries = hash_input_paths(in_files)
     res = run_sec_rtl(
         gold_files=gold_files,
         gate_files=gate_files,
@@ -901,10 +916,15 @@ def fv_run_sec_rtl(
         timeout_sec=timeout_sec,
         config=DEFAULT_CONFIG,
     )
-    in_files = [*gold_files, *gate_files]
-    if miter_file:
-        in_files.append(miter_file)
-    res.update(DEFAULT_REGISTRY.record("fv_run_sec_rtl", result=res, input_files=in_files, config=DEFAULT_CONFIG))
+    res.update(
+        DEFAULT_REGISTRY.record(
+            "fv_run_sec_rtl",
+            result=res,
+            input_files=in_files,
+            pre_input_files=pre_entries,
+            config=DEFAULT_CONFIG,
+        )
+    )
     return res
 
 
@@ -952,6 +972,12 @@ def fv_run_sec_netlist(
     and proves sequential equivalence. Pass `extra_prim_files` for gate-only primitive models or
     `shared_stub_files` to inject a shared hard-macro/IP boundary stub into BOTH gold and gate.
     """
+    in_files = [*rtl_files, *(extra_prim_files or []), *(shared_stub_files or [])]
+    if synplify_vm_file:
+        in_files.append(synplify_vm_file)
+    if miter_file:
+        in_files.append(miter_file)
+    pre_entries = hash_input_paths(in_files)
     res = run_sec_netlist(
         rtl_files=rtl_files,
         synplify_vm_file=synplify_vm_file,
@@ -986,12 +1012,15 @@ def fv_run_sec_netlist(
         timeout_sec=timeout_sec,
         config=DEFAULT_CONFIG,
     )
-    in_files = [*rtl_files, *(extra_prim_files or []), *(shared_stub_files or [])]
-    if synplify_vm_file:
-        in_files.append(synplify_vm_file)
-    if miter_file:
-        in_files.append(miter_file)
-    res.update(DEFAULT_REGISTRY.record("fv_run_sec_netlist", result=res, input_files=in_files, config=DEFAULT_CONFIG))
+    res.update(
+        DEFAULT_REGISTRY.record(
+            "fv_run_sec_netlist",
+            result=res,
+            input_files=in_files,
+            pre_input_files=pre_entries,
+            config=DEFAULT_CONFIG,
+        )
+    )
     return res
 
 
@@ -1004,6 +1033,8 @@ def fv_check_mutation(
     target_module: Optional[str] = None,
     num_mutations: int = 20,
     seed: int = 1,
+    mutation_ids: Optional[list[int]] = None,
+    details_out: Optional[str] = None,
     mode: str = "bmc",
     depth: int = 20,
     engine: Optional[str] = None,
@@ -1024,13 +1055,19 @@ def fv_check_mutation(
       - strategy='targeted': inject explicit mutations (`mutations` list) and assert every one FAILs.
         Runs via SBY with `engine` (default 'smtbmc bitwuzla'), `mode`, `async2sync`, and `multiclock`.
       - strategy='random': sample `num_mutations` Yosys mutations on `target_module` and report detection rate
-        plus source lines of escaped mutants. Always runs single-clock AIGER BMC via `abc bmc3`
-        (the result reports `"engine": "abc bmc3"`; explicit other `engine`/`mode` values emit a warning,
-        and `multiclock=True` is rejected — use `strategy='targeted'` for multiclock models).
+        plus ALL escaped/undecided mutants untruncated (`escaped_details` / `undecided_details`).
+        Pass `mutation_ids=[...]` (1-based) with the same `num_mutations` and `seed` to re-run specific mutants
+        (e.g. at a deeper `depth`). Pass `details_out` to also write the full per-mutant JSON to a file.
+        Always runs single-clock AIGER BMC via `abc bmc3` (the result reports `"engine": "abc bmc3"`;
+        explicit other `engine`/`mode` values emit a warning, and `multiclock=True` is rejected).
     """
+    in_files = [*files, *(aux_files or [])]
+    pre_entries = hash_input_paths(in_files)
     if strategy == "targeted":
         if not mutations:
             raise ValueError("strategy='targeted' requires a non-empty `mutations` list.")
+        if mutation_ids is not None:
+            raise ValueError("`mutation_ids` only applies to strategy='random'.")
         eff_engine = engine or "smtbmc bitwuzla"
         res = check_targeted_mutations(
             files=files,
@@ -1057,7 +1094,8 @@ def fv_check_mutation(
             DEFAULT_REGISTRY.record(
                 "fv_check_mutation",
                 result=res,
-                input_files=[*files, *(aux_files or [])],
+                input_files=in_files,
+                pre_input_files=pre_entries,
                 config=DEFAULT_CONFIG,
             )
         )
@@ -1077,6 +1115,8 @@ def fv_check_mutation(
             num_mutations=num_mutations,
             seed=seed,
             bmc_depth=depth,
+            mutation_ids=mutation_ids,
+            details_out=details_out,
             frontend=frontend,
             defines=defines,
             include_dirs=include_dirs,
@@ -1100,7 +1140,8 @@ def fv_check_mutation(
             DEFAULT_REGISTRY.record(
                 "fv_check_mutation",
                 result=res,
-                input_files=[*files, *(aux_files or [])],
+                input_files=in_files,
+                pre_input_files=pre_entries,
                 config=DEFAULT_CONFIG,
             )
         )
@@ -1151,6 +1192,7 @@ def fv_generate_report(
     assumptions: list[str],
     results_table: Optional[list[dict[str, Any]]] = None,
     run_ids: Optional[list[str]] = None,
+    prior_manifests: Optional[list[str]] = None,
     property_sources: Optional[dict[str, str]] = None,
     cover_max_step: Optional[int] = None,
     mutation_summary: Optional[str] = None,
@@ -1164,14 +1206,13 @@ def fv_generate_report(
     Pass `run_ids` (returned by fv_run_sby / fv_prove_per_property / fv_run_sec_* / fv_check_mutation)
     so the results table, input file SHA-256 hashes, cover depth, and mutation summary are filled in
     by the server from its own records of those runs instead of being typed by the caller.
-    Limits of that binding: the records live only in this server process (gone after a restart, so
-    the report cannot be re-checked later), the returned Markdown is plain text that can be edited
-    afterwards, and only the runs you list appear — list EVERY run on the same inputs, including
-    failed ones. It makes an honest report easy; it does not make a dishonest one impossible.
-    If an input file changed between the listed runs, the report and `warnings` / `input_drift` say
-    which runs saw which version: results on different versions do not support one another.
+    To carry runs across server restarts, either set `FPV_REGISTRY_PATH` (append-only JSONL registry)
+    or pass previously exported `evidence_manifest.json` files via `prior_manifests`.
+    If an input file changed between listed runs (`input_drift`) or WHILE a single run was executing
+    (`invalid_runs`), the report and `warnings` flag it explicitly.
     Pass `property_sources` (e.g. `{"a_no_overflow": "spec:FIFO-REQ-01", "h_cnt_bound": "impl"}`)
-    to separately track specification-anchored vs implementation-derived properties.
+    to separately track specification-anchored vs implementation-derived properties; missing property
+    provenance emits a warning.
     Pass `evidence_dir` ONLY if you explicitly want to archive JSON snapshots & traces to disk
     (default None leaves zero local log files). `cleanup_temp_traces` defaults to False so report
     generation never silently deletes counterexample evidence.
@@ -1182,10 +1223,12 @@ def fv_generate_report(
     exported_evidence: Optional[dict[str, Any]] = None
 
     if run_ids:
-        reg_summary = DEFAULT_REGISTRY.summarize_for_report(run_ids)
+        reg_summary = DEFAULT_REGISTRY.summarize_for_report(run_ids, prior_manifests=prior_manifests)
         verified_binding = True
         if evidence_dir:
-            exported_evidence = DEFAULT_REGISTRY.export_evidence(run_ids, evidence_dir)
+            exported_evidence = DEFAULT_REGISTRY.export_evidence(
+                run_ids, evidence_dir, prior_manifests=prior_manifests
+            )
 
     cleaned = cleanup_all_retained() if cleanup_temp_traces else 0
 
@@ -1209,13 +1252,18 @@ def fv_generate_report(
         else:
             impl_count += 1
 
+    restored_ids = reg_summary["restored_run_ids"] if reg_summary else []
+    restored_note = (
+        f" (restored from `prior_manifests`: `{restored_ids}`)" if restored_ids else ""
+    )
+
     lines = [
         f"# Formal Verification Sign-off Report: `{module_name}`",
         "",
         (
             f"> **Evidence Provenance**: results table filled in by the MCP server from its records of "
-            f"`run_ids={run_ids}`. Those records exist only in the server session that produced this report "
-            "and only the listed runs are shown; to re-check a result, re-run the tool on the hashed inputs."
+            f"`run_ids={run_ids}`{restored_note}. Only the listed runs are shown; to re-check a result "
+            "independently, re-run the tool on the hashed inputs."
             if verified_binding
             else "> **Evidence Provenance**: UNVERIFIED MANUAL SUMMARY (no `run_ids` supplied — tool verdicts were authored manually and are NOT bound to actual runs!)"
         ),
@@ -1233,6 +1281,7 @@ def fv_generate_report(
             f"{impl_count} implementation/helper (`impl`)"
         )
     drift = reg_summary["input_drift"] if reg_summary else []
+    invalid_runs = reg_summary["invalid_runs"] if reg_summary else []
     warnings: list[str] = []
     if reg_summary and reg_summary["input_hashes"]:
         drifted = {d["file"] for d in drift}
@@ -1241,6 +1290,16 @@ def fv_generate_report(
             for k, v in sorted(reg_summary["input_hashes"].items())
         )
         lines.append(f"- **Input File SHA-256 (16-hex)**: {hash_str}")
+    for inv in invalid_runs:
+        changed = ", ".join(
+            f"`{m['file']}` ({m['before_sha'] or 'missing'} -> {m['after_sha'] or 'deleted'})"
+            for m in inv.get("modified_files", [])
+        )
+        warnings.append(
+            f"Invalid run `{inv['run_id']}`: input file(s) changed while the run was executing ({changed}). "
+            "Do not use this run as sign-off evidence; re-run on stable files."
+        )
+        lines.append(f"- **WARNING - {warnings[-1]}**")
     for d in drift:
         vers = "; ".join(f"`{v['sha']}` in {', '.join(v['run_ids'])}" for v in d["versions"])
         warnings.append(
@@ -1249,6 +1308,69 @@ def fv_generate_report(
             "that a later, edited harness is non-vacuous). Re-run on the final inputs, or drop the superseded runs."
         )
         lines.append(f"- **WARNING - {warnings[-1]}**")
+
+    ps = property_sources or {}
+    unspecified_properties: list[str] = []
+    table_lines: list[str] = []
+    if verified_binding and reg_summary is not None:
+        table_lines.extend(
+            [
+                "",
+                "## 3. Proof & Check Results (from the server's run records)",
+                "",
+                "| Run ID | Property / Task | Source (`spec`/`impl`) | Mode / Engine | Verdict | Depth / Time |",
+                "|---|---|---|---|---|---|",
+            ]
+        )
+        for row in reg_summary["rows"]:
+            pname = str(row.get("name", "-"))
+            is_prop = bool(row.get("is_property"))
+            matched_src = ps.get(pname) or ps.get(pname.split(".")[-1])
+            if matched_src:
+                src_label = matched_src
+            elif is_prop:
+                src_label = "unspecified"
+                if pname not in unspecified_properties:
+                    unspecified_properties.append(pname)
+            else:
+                src_label = "-"
+            # An unlabelled assertion has a generated name; show where it is in the source instead.
+            if pname.startswith("$") and row.get("src"):
+                pname = f"{pname} @ {row['src']}"
+            table_lines.append(
+                f"| `{row.get('run_id', '-')}` | {pname} | `{src_label}` | "
+                f"{row.get('mode', '-')} | **{row.get('status', '-')}** | {row.get('depth_or_time', '-')} |"
+            )
+    else:
+        table_lines.extend(
+            [
+                "",
+                "## 3. Proof Results (Manual / Unbound)",
+                "",
+                "| Property / Task | Source (`spec`/`impl`) | Mode / Engine | Depth / Frame | Verdict | Time (s) |",
+                "|---|---|---|---|---|---:|",
+            ]
+        )
+        for row in results_table or []:
+            pname = str(row.get("name", "-"))
+            src_label = row.get("spec_ref") or ps.get(pname) or ps.get(pname.split(".")[-1]) or "unspecified"
+            if src_label == "unspecified" and pname not in unspecified_properties:
+                unspecified_properties.append(pname)
+            table_lines.append(
+                f"| {pname} | `{src_label}` | {row.get('engine', '-')} | "
+                f"{row.get('depth', '-')} | **{row.get('verdict', '-')}** | {row.get('elapsed_sec', '-')} |"
+            )
+
+    if unspecified_properties:
+        sample = ", ".join(f"`{p}`" for p in unspecified_properties[:8])
+        more = f" (+{len(unspecified_properties) - 8} more)" if len(unspecified_properties) > 8 else ""
+        warnings.append(
+            f"Property provenance unspecified for {len(unspecified_properties)} property row(s): {sample}{more}. "
+            "Pass `property_sources` mapping each assertion to `spec:<REQ>` or `impl` so reviewers can distinguish "
+            "specification checks from implementation helpers."
+        )
+        lines.append(f"- **WARNING - {warnings[-1]}**")
+
     if exported_evidence:
         lines.append(f"- **Exported Evidence Archive**: `{exported_evidence['manifest']}`")
 
@@ -1271,53 +1393,17 @@ def fv_generate_report(
     lines.append("- **Stand-in Formal Models (IP / memory / FIFO)**:")
     for m in formal_models or ["(none)"]:
         lines.append(f"  - `{m}`")
-
-    if verified_binding and reg_summary is not None:
-        lines.extend(
-            [
-                "",
-                "## 3. Proof & Check Results (from the server's run records)",
-                "",
-                "| Run ID | Property / Task | Source (`spec`/`impl`) | Mode / Engine | Verdict | Depth / Time |",
-                "|---|---|---|---|---|---|",
-            ]
-        )
-        ps = property_sources or {}
-        for row in reg_summary["rows"]:
-            pname = str(row.get("name", "-"))
-            src_label = ps.get(pname) or ps.get(pname.split(".")[-1]) or "unspecified"
-            # An unlabelled assertion has a generated name; show where it is in the source instead.
-            if pname.startswith("$") and row.get("src"):
-                pname = f"{pname} @ {row['src']}"
-            lines.append(
-                f"| `{row.get('run_id', '-')}` | {pname} | `{src_label}` | "
-                f"{row.get('mode', '-')} | **{row.get('status', '-')}** | {row.get('depth_or_time', '-')} |"
-            )
-    else:
-        lines.extend(
-            [
-                "",
-                "## 3. Proof Results (Manual / Unbound)",
-                "",
-                "| Property / Task | Source (`spec`/`impl`) | Mode / Engine | Depth / Frame | Verdict | Time (s) |",
-                "|---|---|---|---|---|---:|",
-            ]
-        )
-        ps = property_sources or {}
-        for row in results_table or []:
-            pname = str(row.get("name", "-"))
-            src_label = row.get("spec_ref") or ps.get(pname) or "unspecified"
-            lines.append(
-                f"| {pname} | `{src_label}` | {row.get('engine', '-')} | "
-                f"{row.get('depth', '-')} | **{row.get('verdict', '-')}** | {row.get('elapsed_sec', '-')} |"
-            )
+    lines.extend(table_lines)
 
     return {
         "ok": True,
         "verified_from_registry": verified_binding,
         "bound_run_ids": list(run_ids or []),
+        "restored_run_ids": restored_ids,
         "input_hashes": reg_summary["input_hashes"] if reg_summary else {},
         "input_drift": drift,
+        "invalid_runs": invalid_runs,
+        "unspecified_properties": unspecified_properties,
         "warnings": warnings,
         "exported_evidence": exported_evidence,
         "cleaned_temp_dirs": cleaned,

@@ -2232,6 +2232,204 @@ class TestAI4FPVLocalE2E(unittest.TestCase):
             cleanup_all_retained()
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_25_evidence_integrity_persistence_mutation_and_report_warnings(self) -> None:
+        """USXGMII batch-1 fixes (#1, #2, #3, #7, #9):
+        1. Pre/post input hashing flags runs whose input files changed mid-run as INVALID.
+        2. Random mutation returns ALL escaped/undecided mutants untruncated (even past #30) + optional details_out.
+        3. Optional JSONL registry persistence survives restarts, and fv_generate_report accepts prior_manifests.
+        7. fv_generate_report warns on unspecified property_sources and renders `-` for task-level rows.
+        9. fv_check_mutation(strategy='random', mutation_ids=[...]) re-runs specific mutant IDs deterministically."""
+        import json
+        from unittest import mock
+
+        from fpv_mcp import run_registry, server
+        from fpv_mcp.run_registry import DEFAULT_REGISTRY, RunRegistry, hash_input_paths
+
+        tmp = Path(tempfile.mkdtemp(prefix="ai4fpv_test_b1_"))
+        try:
+            # --- #1: Mid-run file modification detection ---
+            sv_mid = tmp / "mid_edit.sv"
+            sv_mid.write_text(
+                "module mid_edit (input logic clk, input logic rst, output logic [3:0] q);\n"
+                "  always_ff @(posedge clk) if (rst) q <= 0; else q <= q + 4'd1;\n"
+                "  reg f_pv = 1'b0; always @(posedge clk) f_pv <= 1'b1;\n"
+                "  always @(*) if (!f_pv) assume (rst);\n"
+                "  always @(posedge clk) if (f_pv) assume (!rst);\n"
+                "  always @(posedge clk) if (f_pv && !rst) c_hit: cover (q == 4'd2);\n"
+                "  always @(posedge clk) if (f_pv && !rst) a_ok: assert (q <= 4'd15);\n"
+                "endmodule\n",
+                encoding="utf-8",
+            )
+            pre_sha = hash_input_paths([sv_mid])[0]["sha"]
+            real_run_sby = server.run_sby
+
+            def _edit_mid_run(*args, **kwargs):
+                res = real_run_sby(*args, **kwargs)
+                # Mutate the source file on disk BEFORE the run returns to server.py
+                sv_mid.write_text(sv_mid.read_text(encoding="utf-8") + "// edited mid-run\n", encoding="utf-8")
+                return res
+
+            with mock.patch.object(server, "run_sby", side_effect=_edit_mid_run):
+                dirty_cov = fv_run_sby(
+                    files=[str(sv_mid)], top="mid_edit", mode="cover", depth=6,
+                    engine="smtbmc boolector", keep_traces=False,
+                )
+            post_sha = hash_input_paths([sv_mid])[0]["sha"]
+            self.assertNotEqual(pre_sha, post_sha)
+            self.assertTrue(dirty_cov.get("inputs_modified_during_run"), dirty_cov)
+            self.assertFalse(dirty_cov.get("valid_evidence", True))
+            self.assertEqual(dirty_cov["inputs_modified_details"][0]["before_sha"], pre_sha)
+            self.assertEqual(dirty_cov["inputs_modified_details"][0]["after_sha"], post_sha)
+            self.assertTrue(any("INVALID EVIDENCE" in w for w in dirty_cov["warnings"]), dirty_cov["warnings"])
+            # Recorded input_hashes must stay anchored to pre-run snapshot, not post-edit file
+            rec_dirty = DEFAULT_REGISTRY.get(dirty_cov["run_id"])
+            self.assertEqual(rec_dirty["input_hashes"]["mid_edit.sv"], pre_sha)
+
+            rep_dirty = fv_generate_report(
+                module_name="mid_edit", run_ids=[dirty_cov["run_id"]],
+                frontend="slang", proof_type="BMC", bridging_status="None",
+                parameters_used={}, production_extrapolation="n/a", assumptions=[],
+            )
+            self.assertEqual(len(rep_dirty["invalid_runs"]), 1)
+            self.assertEqual(rep_dirty["invalid_runs"][0]["run_id"], dirty_cov["run_id"])
+            self.assertIn("[INVALID: inputs modified during run]", rep_dirty["report_markdown"])
+            self.assertTrue(any("Invalid run" in w for w in rep_dirty["warnings"]), rep_dirty["warnings"])
+
+            # --- #2 & #9: Untruncated escaped_details past #30, details_out, and mutation_ids re-run ---
+            sv_mut = tmp / "mut_many.sv"
+            sv_mut.write_text(
+                "module mut_many (\n"
+                "  input logic clk, input logic rst,\n"
+                "  input logic [7:0] a, input logic [7:0] b,\n"
+                "  output logic [7:0] checked_y,\n"
+                "  output logic [7:0] unchk_y\n"
+                ");\n"
+                "  always_ff @(posedge clk) begin\n"
+                "    if (rst) begin checked_y <= 8'd0; unchk_y <= 8'd0; end\n"
+                "    else begin\n"
+                "      checked_y <= a ^ b;\n"
+                "      unchk_y   <= (a + b) ^ (a & b) ^ {a[6:0], b[7]};\n"
+                "    end\n"
+                "  end\n"
+                "  reg f_pv = 1'b0; always @(posedge clk) f_pv <= 1'b1;\n"
+                "  always @(*) if (!f_pv) assume (rst);\n"
+                "  always @(posedge clk) if (f_pv) assume (!rst);\n"
+                "  always @(posedge clk) if (f_pv && !rst && $past(!rst)) a_chk: assert (checked_y == ($past(a) ^ $past(b)));\n"
+                "endmodule\n",
+                encoding="utf-8",
+            )
+            det_path = tmp / "mut_details.json"
+            mut_full = fv_check_mutation(
+                files=[str(sv_mut)], top="mut_many", strategy="random",
+                target_module="mut_many", num_mutations=36, seed=1, depth=6,
+                details_out=str(det_path),
+            )
+            self.assertTrue(mut_full["ok"], mut_full)
+            self.assertEqual(mut_full["total_listed_mutations"], 36)
+            self.assertEqual(mut_full["sampled_mutations"], 36)
+            self.assertTrue(mut_full["sample_details_truncated"])
+            self.assertEqual(len(mut_full["escaped_details"]), mut_full["escaped"])
+            self.assertGreater(mut_full["escaped"], 0)
+            # Confirm escapes with id > 30 are preserved untruncated in escaped_details
+            high_escapes = [e for e in mut_full["escaped_details"] if e["id"] > 30]
+            self.assertTrue(high_escapes, f"Expected at least one escape past #30: {mut_full['escaped_details']}")
+            self.assertTrue(all(e["src"] and e["mutation"].startswith("mutate ") for e in mut_full["escaped_details"]))
+            self.assertTrue(det_path.is_file())
+            det_json = json.loads(det_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(det_json["all_details"]), 36)
+
+            # Re-run a single escaped mutant by ID (deterministic with same num_mutations & seed)
+            target_id = high_escapes[0]["id"]
+            mut_one = fv_check_mutation(
+                files=[str(sv_mut)], top="mut_many", strategy="random",
+                target_module="mut_many", num_mutations=36, seed=1, depth=6,
+                mutation_ids=[target_id],
+            )
+            self.assertTrue(mut_one["ok"], mut_one)
+            self.assertEqual(mut_one["sampled_mutations"], 1)
+            self.assertEqual(mut_one["selected_mutation_ids"], [target_id])
+            self.assertEqual(mut_one["escaped"], 1)
+            self.assertEqual(mut_one["escaped_details"][0]["id"], target_id)
+            self.assertEqual(mut_one["escaped_details"][0]["mutation"], high_escapes[0]["mutation"])
+
+            with self.assertRaises(ValueError):
+                fv_check_mutation(
+                    files=[str(sv_mut)], top="mut_many", strategy="random",
+                    target_module="mut_many", num_mutations=10, seed=1, depth=4,
+                    mutation_ids=[99],
+                )
+
+            # --- #3: Persistent JSONL RunRegistry survives restart + prior_manifests cross-session report ---
+            reg_file = tmp / "runs.jsonl"
+            reg1 = RunRegistry(persist_path=reg_file)
+            r_a = reg1.record(
+                "fv_run_sby",
+                result={"mode": "cover", "status": "PASS", "max_cover_step": 5, "depth": 10, "engine": "smtbmc", "elapsed_sec": 0.1},
+                input_files=[sv_mut],
+            )
+            reg1.append_warning(r_a["run_id"], "persisted test warning")
+            r_b = reg1.record(
+                "fv_prove_per_property",
+                result={
+                    "frontend": "slang",
+                    "all_proved": True,
+                    "properties": [{"property": "a_chk", "src": "mut_many.sv:18", "verdict": "PROVED", "engine_used": "abc pdr", "elapsed_sec": 0.2}],
+                },
+                input_files=[sv_mut],
+            )
+            self.assertTrue(reg_file.is_file())
+
+            # Simulate restart by constructing a fresh RunRegistry pointing to the same file
+            reg2 = RunRegistry(persist_path=reg_file)
+            self.assertEqual(reg2.list_ids(), [r_a["run_id"], r_b["run_id"]])
+            self.assertIn("persisted test warning", reg2.get(r_a["run_id"])["result"]["warnings"])
+            r_c = reg2.record("fv_run_sby", result={"mode": "bmc", "status": "PASS"}, input_files=[sv_mut])
+            self.assertIn("_0003_", r_c["run_id"], r_c["run_id"])
+
+            # Export manifest from reg1, then combine an exported run_id with a brand-new session via prior_manifests
+            ev_old = tmp / "ev_old"
+            exported = reg1.export_evidence([r_a["run_id"], r_b["run_id"]], ev_old)
+            fresh_reg = RunRegistry()
+            r_new = fresh_reg.record(
+                "fv_run_sby",
+                result={"mode": "bmc", "status": "PASS", "depth": 12, "engine": "smtbmc", "elapsed_sec": 0.2},
+                input_files=[sv_mut],
+            )
+            with mock.patch.object(server, "DEFAULT_REGISTRY", fresh_reg):
+                # --- #7: Property provenance unspecified triggers warning; task-level rows render `-` ---
+                rep_unspec = fv_generate_report(
+                    module_name="mut_many",
+                    run_ids=[r_a["run_id"], r_b["run_id"], r_new["run_id"]],
+                    prior_manifests=[exported["manifest"]],
+                    frontend="slang", proof_type="PDR", bridging_status="None",
+                    parameters_used={}, production_extrapolation="n/a", assumptions=[],
+                )
+                self.assertEqual(rep_unspec["restored_run_ids"], [r_a["run_id"], r_b["run_id"]])
+                self.assertEqual(rep_unspec["unspecified_properties"], ["a_chk"])
+                self.assertTrue(
+                    any("Property provenance unspecified" in w for w in rep_unspec["warnings"]),
+                    rep_unspec["warnings"],
+                )
+                # Task-level sby:cover row shows `-`, not `unspecified`
+                self.assertIn("| sby:cover (smtbmc) | `-` |", rep_unspec["report_markdown"])
+                self.assertIn("| a_chk | `unspecified` |", rep_unspec["report_markdown"])
+
+                # Supplying property_sources clears the warning
+                rep_spec = fv_generate_report(
+                    module_name="mut_many",
+                    run_ids=[r_a["run_id"], r_b["run_id"], r_new["run_id"]],
+                    prior_manifests=[exported["manifest"]],
+                    property_sources={"a_chk": "spec:REQ-CHK-01"},
+                    frontend="slang", proof_type="PDR", bridging_status="None",
+                    parameters_used={}, production_extrapolation="n/a", assumptions=[],
+                )
+                self.assertEqual(rep_spec["unspecified_properties"], [])
+                self.assertEqual(rep_spec["warnings"], [])
+                self.assertIn("| a_chk | `spec:REQ-CHK-01` |", rep_spec["report_markdown"])
+        finally:
+            cleanup_all_retained()
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

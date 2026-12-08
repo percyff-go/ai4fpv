@@ -192,6 +192,21 @@ def check_targeted_mutations(
     }
 
 
+def _parse_mutation_cmd(mcmd: str) -> dict[str, Any]:
+    """Extract structured metadata (src, mode, cell, port, portbit) from a Yosys `mutate` command."""
+    def _opt(flag: str) -> Optional[str]:
+        m = re.search(rf"(?:^|\s)-{flag}\s+(\S+)", mcmd)
+        return m.group(1) if m else None
+
+    return {
+        "src": _opt("src") or "(unknown)",
+        "mode": _opt("mode") or "",
+        "cell": _opt("cell") or "",
+        "port": _opt("port") or "",
+        "portbit": _opt("portbit") or "",
+    }
+
+
 def check_mutation_coverage(
     files: Sequence[str | Path],
     top: str,
@@ -200,6 +215,8 @@ def check_mutation_coverage(
     num_mutations: int = 20,
     seed: int = 1,
     bmc_depth: int = 20,
+    mutation_ids: Optional[Sequence[int]] = None,
+    details_out: Optional[str | Path] = None,
     frontend: str = "auto",
     defines: Optional[Sequence[str]] = None,
     include_dirs: Optional[Sequence[str | Path]] = None,
@@ -215,9 +232,11 @@ def check_mutation_coverage(
     Lightweight Yosys-native mutation coverage (inspired by MCY):
       1. Elaborates the formal model once and samples `num_mutations` mutations on `target_module`
          using `yosys mutate -list`.
-      2. For each sampled mutant, applies the mutation (plus any probes/cutpoints) and runs fast
-         ABC BMC (`abc bmc3`) to measure whether the existing formal assertions catch it.
-      3. Aggregates caught vs escaped mutations by RTL source line to pinpoint assertion blind spots.
+      2. For each sampled mutant (or only the 1-based `mutation_ids` subset when given), applies
+         the mutation (plus any probes/cutpoints) and runs fast ABC BMC (`abc bmc3`) to measure
+         whether the existing formal assertions catch it.
+      3. Returns every ESCAPED and UNDECIDED mutant in full (untruncated) so every escape can be
+         audited, and optionally writes the complete per-mutant JSON report to `details_out`.
     """
     from .yosys_utils import is_aux_data_file
 
@@ -348,6 +367,25 @@ def check_mutation_coverage(
                 "ok": False,
                 "error": f"No mutations generated for module '{resolved_mod}'. Available modules: {mod_names}",
             }
+
+        selected_ids: list[int]
+        if mutation_ids is not None:
+            dedup_ids: list[int] = []
+            for raw_id in mutation_ids:
+                i = int(raw_id)
+                if i not in dedup_ids:
+                    dedup_ids.append(i)
+            if not dedup_ids:
+                raise ValueError("`mutation_ids` cannot be empty when specified.")
+            bad = [i for i in dedup_ids if i < 1 or i > len(mut_cmds)]
+            if bad:
+                raise ValueError(
+                    f"mutation_ids {bad} out of range 1..{len(mut_cmds)} "
+                    f"(num_mutations={num_mutations}, seed={seed})."
+                )
+            selected_ids = dedup_ids
+        else:
+            selected_ids = list(range(1, len(mut_cmds) + 1))
 
         def _export_and_check_aiger(
             label: str,
@@ -482,26 +520,43 @@ def check_mutation_coverage(
         undecided = 0
         escaped_by_src: Counter[str] = Counter()
         details: list[dict[str, Any]] = []
+        escaped_details: list[dict[str, Any]] = []
+        undecided_details: list[dict[str, Any]] = []
 
-        for idx, mcmd in enumerate(mut_cmds, 1):
-            src_m = re.search(r"-src\s+(\S+)", mcmd)
-            src_loc = src_m.group(1) if src_m else "(unknown)"
+        for idx in selected_ids:
+            mcmd = mut_cmds[idx - 1]
+            meta = _parse_mutation_cmd(mcmd)
+            src_loc = meta["src"]
 
-            m_verdict, _na, _triv, _msg = _export_and_check_aiger(
+            m_verdict, _na, _triv, m_msg = _export_and_check_aiger(
                 f"m_{idx}", mcmd, per_mutant_timeout_sec
             )
+            entry: dict[str, Any] = {
+                "id": idx,
+                "verdict": "UNDECIDED",
+                "src": src_loc,
+                "mode": meta["mode"],
+                "cell": meta["cell"],
+                "port": meta["port"],
+                "portbit": meta["portbit"],
+                "mutation": mcmd,
+            }
             if m_verdict == "FAIL":
-                verdict = "CAUGHT"
+                entry["verdict"] = "CAUGHT"
                 caught += 1
             elif m_verdict == "PASS":
-                verdict = "ESCAPED"
+                entry["verdict"] = "ESCAPED"
                 escaped += 1
                 escaped_by_src[src_loc] += 1
+                escaped_details.append(entry)
             else:
-                verdict = "UNDECIDED"
+                entry["verdict"] = "UNDECIDED"
+                if m_msg:
+                    entry["detail"] = m_msg[-300:]
                 undecided += 1
+                undecided_details.append(entry)
 
-            details.append({"id": idx, "verdict": verdict, "src": src_loc, "mutation": mcmd[:140]})
+            details.append(entry)
 
         decided = caught + escaped
         cov_pct = round(100.0 * caught / decided, 1) if decided else 0.0
@@ -511,7 +566,42 @@ def check_mutation_coverage(
                 "All harness assertions simplified to constant true (lat=0, and=0) on the baseline; "
                 "assertions appear vacuous/tautological."
             )
-        return {
+
+        details_file: Optional[str] = None
+        if details_out:
+            out_p = Path(details_out).resolve()
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(
+                _json.dumps(
+                    {
+                        "target_module": target_module,
+                        "resolved_module": resolved_mod,
+                        "seed": seed,
+                        "num_mutations": num_mutations,
+                        "total_listed_mutations": len(mut_cmds),
+                        "selected_mutation_ids": selected_ids if mutation_ids is not None else None,
+                        "bmc_depth": bmc_depth,
+                        "caught": caught,
+                        "escaped": escaped,
+                        "undecided": undecided,
+                        "detection_rate_pct": cov_pct,
+                        "escaped_by_source": [
+                            {"src": k, "escaped_count": v} for k, v in escaped_by_src.most_common()
+                        ],
+                        "escaped_details": escaped_details,
+                        "undecided_details": undecided_details,
+                        "all_details": details,
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            details_file = str(out_p)
+
+        sample_cap = 30
+        out: dict[str, Any] = {
             "ok": True,
             "baseline_status": "PASS",
             "baseline_active_assertions": base_asserts,
@@ -521,22 +611,33 @@ def check_mutation_coverage(
             "frontend": resolved_fe,
             "target_module": target_module,
             "bmc_depth": bmc_depth,
-            "sampled_mutations": len(mut_cmds),
+            "seed": seed,
+            "total_listed_mutations": len(mut_cmds),
+            "sampled_mutations": len(selected_ids),
             "caught": caught,
             "escaped": escaped,
             "undecided": undecided,
             "detection_rate_pct": cov_pct,
             "note": (
                 "Detection rate is measured over all sampled mutants (including functionally equivalent ones); "
-                "inspect escaped_by_source to identify genuinely untested RTL lines."
+                "every ESCAPED and UNDECIDED mutant is returned untruncated in `escaped_details` / `undecided_details` "
+                "(re-run any subset via `mutation_ids=[...]` with the same `num_mutations` and `seed`)."
             ),
             "escaped_by_source": [
-                {"src": k, "escaped_count": v} for k, v in escaped_by_src.most_common(15)
+                {"src": k, "escaped_count": v} for k, v in escaped_by_src.most_common()
             ],
-            "sample_details": details[:30],
+            "escaped_details": escaped_details,
+            "undecided_details": undecided_details,
+            "sample_details": details[:sample_cap],
+            "sample_details_truncated": len(details) > sample_cap,
             "generated_ys": (workdir / "baseline.ys").read_text(encoding="utf-8", errors="replace")
             if (workdir / "baseline.ys").exists()
             else "",
         }
+        if mutation_ids is not None:
+            out["selected_mutation_ids"] = selected_ids
+        if details_file is not None:
+            out["details_file"] = details_file
+        return out
     finally:
         cleanup_workdir(workdir)
