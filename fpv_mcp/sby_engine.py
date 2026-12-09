@@ -5,13 +5,16 @@ from __future__ import annotations
 import concurrent.futures
 import hashlib
 import json
+import os
 import re
 import shlex
 import shutil
+import sys
 import time
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
+from . import witness_wrapper
 from .config import DEFAULT_CONFIG, FPVConfig, to_posix_path
 from .remote import run_remote_bundle
 from .runner import (
@@ -277,9 +280,14 @@ def _parse_sby_output(output: str, *, summary_text: str = "") -> dict[str, Any]:
     induct_failed = bool(re.search(r"Temporal induction failed|trace_induct\.vcd|trace_induct\.yw", output))
 
     # ABC engines (abc bmc3 / pdr) report a counterexample as a miter frame. SBY then converts
-    # the AIGER witness; if that conversion crashes SBY ends in ERROR even though a real
-    # failure was found, so keep the frame to let the caller report FAIL.
-    abc_cex = [int(x) for x in re.findall(r"Output \d+ of miter .* was asserted in frame (\d+)", output)]
+    # the AIGER witness; if post-processing crashes SBY ends in ERROR even though a real
+    # failure was found, so keep the output index and frame for recovery / FAIL reporting.
+    abc_cex_matches = [
+        (int(m.group(1)), int(m.group(2)))
+        for m in re.finditer(r"Output (\d+) of miter .* was asserted in frame (\d+)", output)
+    ]
+    abc_cex = [frame for _, frame in abc_cex_matches]
+    abc_cex_output = abc_cex_matches[-1][0] if abc_cex_matches else None
 
     undriven: list[str] = []
     undriven_details: list[tuple[str, str]] = []
@@ -305,6 +313,7 @@ def _parse_sby_output(output: str, *, summary_text: str = "") -> dict[str, Any]:
     return {
         "sby_rc": sby_rc,
         "abc_cex_frame": abc_cex[-1] if abc_cex else None,
+        "abc_cex_output": abc_cex_output,
         "cex_step": cex_step,
         "undriven_wires": undriven,
         "undriven_wire_details": undriven_details,
@@ -629,28 +638,246 @@ def _replay_yw_traces(
     return replay_warnings
 
 
-def _build_remote_sby_script(*, fast_vcd: bool, top: str) -> str:
-    if not fast_vcd:
-        return "sby -f -d sby_out job.sby"
-    q_top = shlex.quote(top)
-    return (
-        "sby -f -d sby_out job.sby; rc=$?; "
-        "il=sby_out/model/design_prep.il; [ -f \"$il\" ] || il=sby_out/model/design.il; "
-        "if [ -f \"$il\" ]; then "
-        "  for yw in sby_out/engine_*/*.yw; do "
-        "    [ -f \"$yw\" ] || continue; "
-        "    vcd=\"${yw%.yw}.vcd\"; "
-        "    [ -f \"$vcd\" ] && continue; "
-        f"    yosys -q -p \"read_rtlil $il; sim -r $yw -vcd $vcd \"'{top}' || true; "
-        "  done; "
+def _prepare_witness_env(workdir: Path, config: FPVConfig) -> dict[str, str]:
+    """
+    Stage a thin `WITNESS` wrapper in `workdir` so SBY's `yosys-witness aiw2yw` calls fall back
+    to our fixed stdlib converter when upstream crashes on unmapped AIGER inputs.
+    """
+    script_path = Path(witness_wrapper.__file__).resolve()
+    real_witness = config.tool_path("yosys-witness")
+    if os.name == "nt":
+        launcher = workdir / "_aiw_witness.cmd"
+        launcher.write_text(
+            f'@echo off\r\n"{sys.executable}" "{script_path}" %*\r\n',
+            encoding="utf-8",
+        )
+        witness_val = f'"{launcher}"'
+    else:
+        launcher = workdir / "_aiw_witness.sh"
+        launcher.write_text(
+            f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(script_path))} \"$@\"\n",
+            encoding="utf-8",
+        )
+        launcher.chmod(0o755)
+        witness_val = shlex.quote(str(launcher))
+    return {"WITNESS": witness_val, "AI4FPV_REAL_WITNESS": real_witness}
+
+
+def _lookup_jny_prop_src(design_json: Path, raw_path: Any) -> str:
+    """Best-effort `src` lookup for a `.ywa` assertion path from SBY's `model/design.json` (write_jny)."""
+    if not design_json.is_file():
+        return ""
+    if isinstance(raw_path, dict):
+        parts = raw_path.get("path") or []
+    elif isinstance(raw_path, list):
+        parts = raw_path
+    else:
+        return ""
+    norm_parts = [str(p).lstrip("\\") for p in parts if str(p)]
+    if not norm_parts:
+        return ""
+    try:
+        data = json.loads(design_json.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    modules = data.get("modules")
+    if not isinstance(modules, list):
+        return ""
+
+    by_name: dict[str, dict[str, Any]] = {}
+    top_mod: Optional[dict[str, Any]] = None
+    for mod in modules:
+        if not isinstance(mod, dict):
+            continue
+        mname = str(mod.get("name") or "").lstrip("\\")
+        by_name[mname] = mod
+        if (mod.get("attributes") or {}).get("top"):
+            top_mod = mod
+
+    def _find_cell(mod: dict[str, Any], target: str, *, prop_only: bool) -> Optional[tuple[str, dict[str, Any]]]:
+        for sort in mod.get("cell_sorts") or []:
+            ctype = str(sort.get("type") or "")
+            if prop_only and ctype not in ("$assert", "$check"):
+                continue
+            for cell in sort.get("cells") or []:
+                cname = str(cell.get("name") or "").lstrip("\\")
+                attrs = cell.get("attributes") or {}
+                hdl = str(attrs.get("hdlname") or "").lstrip("\\")
+                if cname == target or hdl == target:
+                    return ctype, cell
+        return None
+
+    cur = top_mod
+    if cur is not None:
+        for seg in norm_parts[:-1]:
+            found = _find_cell(cur, seg, prop_only=False)
+            if not found:
+                cur = None
+                break
+            cur = by_name.get(found[0].lstrip("\\"))
+            if cur is None:
+                break
+        if cur is not None:
+            leaf = _find_cell(cur, norm_parts[-1], prop_only=True)
+            if leaf is not None:
+                return str((leaf[1].get("attributes") or {}).get("src") or "")
+
+    # Fallback: unique leaf match across all modules (handles flattened/renamed paths)
+    matches: list[str] = []
+    for mod in modules:
+        if not isinstance(mod, dict):
+            continue
+        leaf = _find_cell(mod, norm_parts[-1], prop_only=True)
+        if leaf is not None:
+            src = str((leaf[1].get("attributes") or {}).get("src") or "")
+            if src:
+                matches.append(src)
+    return matches[0] if len(set(matches)) == 1 else ""
+
+
+def _recover_abc_cex(
+    trace_root: Optional[Path],
+    *,
+    abc_cex_output: Optional[int],
+    abc_cex_frame: int,
+    keep_traces: bool,
+    config: FPVConfig = DEFAULT_CONFIG,
+    control: Optional[RunControl] = None,
+) -> tuple[bool, list[dict[str, Any]], list[str]]:
+    """
+    Recover a verified VCD trace and failing assertion after an ABC engine found a counterexample
+    but SBY's `aigsmt` post-processing failed (e.g. `ValueError: Yosys witness signal mismatch`).
+
+    1. Replays any produced `.yw` witness via `yosys sim -hdlname -summary` and keeps the VCD ONLY
+       when `summary.json` confirms an `$assert` failed with no earlier `$assume` violation.
+    2. If no assertion name was recovered from replay, looks up `abc_cex_output` in
+       `model/design_aiger.ywa` (plus `model/design.json` for `src`).
+    """
+    recovered_vcd = False
+    recovered_asserts: list[dict[str, Any]] = []
+    notes: list[str] = []
+    if trace_root is None or not trace_root.exists():
+        return recovered_vcd, recovered_asserts, notes
+
+    if keep_traces:
+        by_engine: dict[Path, list[Path]] = {}
+        for yw in sorted(trace_root.rglob("*.yw")):
+            if yw.is_file():
+                by_engine.setdefault(yw.parent, []).append(yw)
+
+        yosys = config.tool_path("yosys")
+        for eng_dir, yws in by_engine.items():
+            if any(eng_dir.glob("*.vcd")):
+                continue
+            yw = next((p for p in yws if p.name == "trace_aiw.yw"), yws[0])
+            task_dir = eng_dir.parent
+            il_path = task_dir / "model" / "design_prep.il"
+            if not il_path.exists():
+                il_path = task_dir / "model" / "design.il"
+            if not il_path.exists():
+                continue
+
+            vcd = eng_dir / ("trace.vcd" if yw.stem.endswith("_aiw") else f"{yw.stem}.vcd")
+            summary_json = vcd.with_suffix(".json")
+            script = (
+                f"read_rtlil {to_posix_path(il_path)}; "
+                f"sim -hdlname -summary {to_posix_path(summary_json)} "
+                f"-r {to_posix_path(yw)} -vcd {to_posix_path(vcd)}"
+            )
+            sr = run_command(
+                [yosys, "-q", "-p", script],
+                cwd=task_dir.parent,
+                timeout_sec=120,
+                config=config,
+                control=control,
+            )
+            if sr.returncode != 0 or not vcd.is_file() or not summary_json.is_file():
+                vcd.unlink(missing_ok=True)
+                summary_json.unlink(missing_ok=True)
+                err = (sr.stderr or sr.stdout).strip().splitlines()
+                detail = err[-1] if err else f"rc={sr.returncode}"
+                notes.append(f"Witness fallback replay via yosys sim failed ({detail}).")
+                continue
+
+            ok_sim, sim_asserts, reject_reason = witness_wrapper.verify_sim_summary(
+                summary_json, fallback_step=abc_cex_frame
+            )
+            if not ok_sim:
+                vcd.unlink(missing_ok=True)
+                summary_json.unlink(missing_ok=True)
+                if reject_reason:
+                    notes.append(reject_reason)
+                continue
+
+            _ensure_vcd_timescale(vcd)
+            recovered_vcd = True
+            recovered_asserts.extend(sim_asserts)
+
+    if not recovered_asserts and abc_cex_output is not None:
+        for ywa_path in sorted(trace_root.rglob("design_aiger.ywa")):
+            try:
+                ywa = json.loads(ywa_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            asserts = ywa.get("asserts") or []
+            if 0 <= abc_cex_output < len(asserts):
+                raw_prop = asserts[abc_cex_output]
+                prop_name = _normalize_ywa_assert_name(raw_prop)
+                prop_src = _lookup_jny_prop_src(ywa_path.parent / "design.json", raw_prop)
+                recovered_asserts.append(
+                    {"cell": prop_name, "src": prop_src, "step": abc_cex_frame}
+                )
+                break
+
+    return recovered_vcd, recovered_asserts, notes
+
+
+def _build_remote_sby_script(*, fast_vcd: bool, top: str, keep_traces: bool = True) -> str:
+    # Always stage the pure-stdlib witness wrapper via WITNESS so upstream `yosys-witness aiw2yw`
+    # crashes on unmapped AIGER inputs recover automatically on the remote Linux host too.
+    witness_setup = (
+        "export AI4FPV_REAL_WITNESS=\"${WITNESS:-$(command -v yosys-witness 2>/dev/null || echo yosys-witness)}\"; "
+        "if [ -f _aiw_witness.py ]; then "
+        "  printf '#!/bin/sh\\nexec python3 \"%s/_aiw_witness.py\" \"$@\"\\n' \"$PWD\" > _aiw_witness.sh; "
+        "  chmod +x _aiw_witness.sh; "
+        "  export WITNESS=\"$PWD/_aiw_witness.sh\"; "
         "fi; "
-        "exit $rc"
-    ) if "'" not in top else (
-        f"sby -f -d sby_out job.sby; rc=$?; "
-        f"il=sby_out/model/design_prep.il; [ -f \"$il\" ] || il=sby_out/model/design.il; "
-        f"if [ -f \"$il\" ]; then for yw in sby_out/engine_*/*.yw; do "
-        f"[ -f \"$yw\" ] || continue; vcd=\"${{yw%.yw}}.vcd\"; [ -f \"$vcd\" ] && continue; "
-        f"yosys -q -p \"read_rtlil $il; sim -r $yw -vcd $vcd {q_top}\" || true; done; fi; exit $rc"
+    )
+    if fast_vcd:
+        q_top = shlex.quote(top)
+        return (
+            witness_setup
+            + "sby -f -d sby_out job.sby; rc=$?; "
+            + "il=sby_out/model/design_prep.il; [ -f \"$il\" ] || il=sby_out/model/design.il; "
+            + "if [ -f \"$il\" ]; then "
+            + "  for yw in sby_out/engine_*/*.yw; do "
+            + "    [ -f \"$yw\" ] || continue; "
+            + "    vcd=\"${yw%.yw}.vcd\"; "
+            + "    [ -f \"$vcd\" ] && continue; "
+            + f"    yosys -q -p \"read_rtlil $il; sim -r $yw -vcd $vcd {q_top}\" || true; "
+            + "  done; "
+            + "fi; "
+            + "exit $rc"
+        )
+    if not keep_traces:
+        return witness_setup + "sby -f -d sby_out job.sby"
+    # If SBY fails during aigsmt post-processing after writing trace_aiw.yw, try verified yosys sim replay.
+    return (
+        witness_setup
+        + "sby -f -d sby_out job.sby; rc=$?; "
+        + "if [ $rc -ne 0 ]; then "
+        + "  il=sby_out/model/design_prep.il; [ -f \"$il\" ] || il=sby_out/model/design.il; "
+        + "  if [ -f \"$il\" ] && [ -f _aiw_witness.py ]; then "
+        + "    for yw in sby_out/engine_*/trace_aiw.yw; do "
+        + "      [ -f \"$yw\" ] || continue; "
+        + "      d=$(dirname \"$yw\"); vcd=\"$d/trace.vcd\"; sj=\"$d/trace.json\"; "
+        + "      [ -f \"$vcd\" ] && continue; "
+        + "      if yosys -q -p \"read_rtlil $il; sim -hdlname -summary $sj -r $yw -vcd $vcd\" "
+        + "&& python3 _aiw_witness.py --verify-sim-summary \"$sj\"; then :; else rm -f \"$vcd\" \"$sj\"; fi; "
+        + "    done; "
+        + "  fi; "
+        + "fi; "
+        + "exit $rc"
     )
 
 
@@ -713,6 +940,8 @@ def run_sby(
         expect_known = True
         eff_depth: Optional[int] = depth
         eff_engine = config.resolve_smt_engine(engine) if target == "local" else engine
+        trace_root: Optional[Path] = None
+        witness_env = _prepare_witness_env(workdir, config) if target == "local" else None
         if sby_file:
             src_sby = Path(sby_file).resolve()
             if not src_sby.exists():
@@ -746,7 +975,14 @@ def run_sby(
             else:
                 cmd = [config.tool_path("sby"), "-f", "-d", str(out_dir), str(staged_sby)]
                 trace_root = out_dir
-            res = run_command(cmd, cwd=workdir, timeout_sec=timeout_sec, config=config, control=control)
+            res = run_command(
+                cmd,
+                cwd=workdir,
+                timeout_sec=timeout_sec,
+                config=config,
+                env_extra=witness_env,
+                control=control,
+            )
             traces = _collect_traces(trace_root)
             summary_text = _collect_summary_text(trace_root)
         else:
@@ -786,9 +1022,12 @@ def run_sby(
             file_map["job.sby"] = gen_sby
 
             if target == "testhost":
+                file_map["_aiw_witness.py"] = Path(witness_wrapper.__file__).resolve()
                 remote_res = run_remote_bundle(
                     file_map,
-                    _build_remote_sby_script(fast_vcd=use_fast_vcd, top=top or ""),
+                    _build_remote_sby_script(
+                        fast_vcd=use_fast_vcd, top=top or "", keep_traces=keep_traces
+                    ),
                     ssh_host=ssh_host,
                     timeout_sec=timeout_sec,
                     fetch_vcds=keep_traces,
@@ -800,8 +1039,16 @@ def run_sby(
                 summary_text = ""
             else:
                 out_dir = workdir / "sby_out"
+                trace_root = out_dir
                 cmd = [config.tool_path("sby"), "-f", "-d", str(out_dir), str(gen_sby)]
-                res = run_command(cmd, cwd=workdir, timeout_sec=timeout_sec, config=config, control=control)
+                res = run_command(
+                    cmd,
+                    cwd=workdir,
+                    timeout_sec=timeout_sec,
+                    config=config,
+                    env_extra=witness_env,
+                    control=control,
+                )
                 if use_fast_vcd and not res.timed_out and not (control is not None and control.cancelled):
                     replay_notes.extend(_replay_yw_traces(out_dir, top or "", config=config, control=control))
                 traces = _collect_traces(out_dir)
@@ -810,35 +1057,77 @@ def run_sby(
         parsed = _parse_sby_output(res.combined_output, summary_text=summary_text)
         warnings: list[str] = list(stage_notes) + list(replay_notes)
         abc_aiw2yw_crash = False
+        abc_postproc_error = False
         if res.timed_out:
             parsed["status"] = "TIMEOUT"
         elif control is not None and control.cancelled:
             parsed["status"] = "CANCELLED"
         elif parsed["status"] == "ERROR" and parsed["abc_cex_frame"] is not None:
-            # A real counterexample was found; only SBY's witness post-processing failed.
+            # A real counterexample was found; only SBY's witness post-processing failed
+            # (e.g. `aigsmt` signal mismatch on undriven internal nets, or an unrecoverable witness crash).
             parsed["status"] = "FAIL"
-            abc_aiw2yw_crash = True
-            warnings.append(
-                f"The ABC engine found a counterexample at frame {parsed['abc_cex_frame']}, but SBY failed while "
-                "converting the AIGER witness, so no VCD and no failing-assertion name are available. (Known "
-                "`yosys-witness aiw2yw` defect: it crashes when the witness contains an AIGER input that has no "
-                "entry in the signal map.) The counterexample itself is valid for the checked model. "
-                f"Re-run with engine='smtbmc bitwuzla' and depth={parsed['abc_cex_frame'] + 2} to obtain the trace "
-                "and identify which assertion fails."
-            )
+            abc_postproc_error = True
+            abc_aiw2yw_crash = "aiw2yw" in res.combined_output and "AssertionError" in res.combined_output
+            recovered_vcd = False
+            rec_asserts: list[dict[str, Any]] = []
+            rec_notes: list[str] = []
+            if trace_root is not None:
+                recovered_vcd, rec_asserts, rec_notes = _recover_abc_cex(
+                    trace_root,
+                    abc_cex_output=parsed.get("abc_cex_output"),
+                    abc_cex_frame=parsed["abc_cex_frame"],
+                    keep_traces=keep_traces,
+                    config=config,
+                    control=control,
+                )
+                if recovered_vcd:
+                    traces = _collect_traces(trace_root)
+            if rec_asserts and not parsed["failed_assertions"]:
+                parsed["failed_assertions"] = rec_asserts
+                rec_steps = [a["step"] for a in rec_asserts if isinstance(a.get("step"), int)]
+                if rec_steps:
+                    parsed["cex_step"] = min(rec_steps)
+
+            if traces:
+                warnings.append(
+                    f"The ABC engine found a counterexample at frame {parsed['abc_cex_frame']}; SBY's `aigsmt` "
+                    "post-processing failed, so AI4FPV recovered and verified the VCD trace and failing assertion "
+                    "via `yosys sim`."
+                )
+            else:
+                detail = (" " + " ".join(rec_notes)) if rec_notes else ""
+                if parsed["failed_assertions"]:
+                    names = ", ".join(a.get("cell", "?") for a in parsed["failed_assertions"])
+                    assert_info = f" Failing assertion from AIGER map: {names}."
+                else:
+                    assert_info = " No failing-assertion name could be recovered."
+                warnings.append(
+                    f"The ABC engine found a counterexample at frame {parsed['abc_cex_frame']}, but SBY failed "
+                    f"during witness post-processing, so no VCD trace is available.{assert_info}{detail} "
+                    "The counterexample itself is valid for the checked model. "
+                    f"Re-run with engine='smtbmc bitwuzla' and depth={parsed['abc_cex_frame'] + 2} to obtain the waveform."
+                )
 
         # `status` is always what the engines found. Whether that is the outcome the task asked
         # for (`expect fail` reachability checks end in FAIL on success) is reported separately,
         # from SBY's own exit code, so a caller never has to guess from `status` alone.
         expected_status = (declared_expect or "pass").lower()
         expectation_met: Optional[bool] = None
-        if expect_known and parsed["sby_rc"] is not None and parsed["status"] not in ("TIMEOUT", "CANCELLED"):
-            expectation_met = parsed["sby_rc"] == 0
+        if expect_known and parsed["status"] not in ("TIMEOUT", "CANCELLED"):
+            if abc_postproc_error:
+                expectation_met = "fail" in expected_status.split()
+            elif parsed["sby_rc"] is not None:
+                expectation_met = parsed["sby_rc"] == 0
         status_note: Optional[str] = None
         if expectation_met and parsed["status"] != "PASS":
+            rc_note = (
+                "recovered after SBY witness post-processing error"
+                if abc_postproc_error
+                else "SBY exit code 0"
+            )
             status_note = (
                 f"{parsed['status']} is the outcome this task declared with `expect {expected_status}` "
-                "(SBY exit code 0): the check succeeded. It is not an unexpected failure."
+                f"({rc_note}): the check succeeded. It is not an unexpected failure."
             )
         elif expectation_met is False and parsed["status"] == "PASS":
             status_note = (

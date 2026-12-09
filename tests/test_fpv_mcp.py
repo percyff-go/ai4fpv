@@ -2443,6 +2443,265 @@ class TestAI4FPVLocalE2E(unittest.TestCase):
             cleanup_all_retained()
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_26_abc_bmc3_witness_fix_and_vcd_recovery(self) -> None:
+        """ABC bmc3 witness recovery:
+        1. Pure-stdlib aiw2yw skips unmapped AIGER inputs cleanly and matches upstream yosys-witness
+           bit-for-bit on mapped inputs (including init_only ordering and coalescing).
+        2. Live `abc bmc3` on a gclk-only design (where upstream `yosys-witness aiw2yw` crashes with
+           AssertionError) returns FAIL with VCD, failing assertion name, and `expectation_met=True`
+           for `expect='fail'` (both declarative and via `.sby` file).
+        3. Live `abc bmc3` on a design with an internal undriven wire (where SBY's `aigsmt` fails with
+           signal mismatch) recovers a verified VCD and failing assertion via `yosys sim`.
+        4. Unverified replay (no `$assert` failure or an `$assume` failure) is rejected & VCD deleted,
+           while the assertion name + src are still resolved from `design_aiger.ywa` + `design.json`.
+        5. Remote SBY script configures WITNESS wrapper and has LF-only line endings."""
+        import json
+        import subprocess
+        import sys
+        from unittest import mock
+
+        from fpv_mcp import sby_engine, witness_wrapper
+        from fpv_mcp.config import DEFAULT_CONFIG
+        from fpv_mcp.runner import RunResult
+
+        tmp = Path(tempfile.mkdtemp(prefix="ai4fpv_test_aiw_"))
+        try:
+            # --- 1. Unit equivalence with upstream yosys-witness + unmapped-input handling ---
+            ywa_mapped = {
+                "version": "Yosys Witness Aiger map",
+                "latch_count": 2,
+                "input_count": 5,
+                "clocks": [{"path": ["\\clk"], "offset": 0, "edge": "posedge"}],
+                "inputs": [
+                    {"path": ["\\a"], "offset": 0, "input": 0},
+                    {"path": ["\\a"], "offset": 1, "input": 1},
+                ],
+                "seqs": [{"path": ["\\s"], "offset": 0, "input": 2}],
+                "inits": [
+                    {"path": ["\\r"], "offset": 0, "input": 3},
+                    {"path": ["\\r"], "offset": 1, "input": 4},
+                ],
+            }
+            aiw_text = "1\nb0\n00\n10110\n01001\n.\n"
+            map_f = tmp / "mapped.ywa"
+            aiw_f = tmp / "trace.aiw"
+            yw_ours = tmp / "ours.yw"
+            yw_up = tmp / "up.yw"
+            map_f.write_text(json.dumps(ywa_mapped), encoding="utf-8")
+            aiw_f.write_text(aiw_text, encoding="utf-8")
+
+            res_ours = witness_wrapper.convert_aiw_to_yw(aiw_f, map_f, yw_ours)
+            self.assertEqual((res_ours["steps"], res_ours["missing_inputs"]), (2, []))
+            up = subprocess.run(
+                [DEFAULT_CONFIG.tool_path("yosys-witness"), "aiw2yw", str(aiw_f), str(map_f), str(yw_up)],
+                env=DEFAULT_CONFIG.build_env(),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(up.returncode, 0, up.stderr)
+            d_ours = json.loads(yw_ours.read_text(encoding="utf-8"))
+            d_up = json.loads(yw_up.read_text(encoding="utf-8"))
+            for key in ("format", "clocks", "signals", "steps"):
+                self.assertEqual(d_ours[key], d_up[key], key)
+
+            # Drop input index 2 from the map: upstream crashes with AssertionError, ours succeeds.
+            ywa_gap = {**ywa_mapped, "seqs": []}
+            gap_f = tmp / "gap.ywa"
+            yw_gap = tmp / "gap.yw"
+            gap_f.write_text(json.dumps(ywa_gap), encoding="utf-8")
+            up_gap = subprocess.run(
+                [DEFAULT_CONFIG.tool_path("yosys-witness"), "aiw2yw", str(aiw_f), str(gap_f), str(yw_gap)],
+                env=DEFAULT_CONFIG.build_env(),
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(up_gap.returncode, 0)
+            self.assertIn("AssertionError", up_gap.stderr + up_gap.stdout)
+
+            res_gap = witness_wrapper.convert_aiw_to_yw(aiw_f, gap_f, yw_gap)
+            self.assertEqual((res_gap["steps"], res_gap["missing_inputs"]), (2, [2]))
+            d_gap = json.loads(yw_gap.read_text(encoding="utf-8"))
+            self.assertEqual(len(d_gap["steps"]), 2)
+
+            # --- 2. Live abc bmc3 on gclk-only design (unmapped -I dummy input) ---
+            sv_no_in = tmp / "gclk_only.sv"
+            sv_no_in.write_text(
+                "module gclk_only(output reg [3:0] cnt);\n"
+                "  (* gclk *) wire clk;\n"
+                "  initial cnt = 4'd0;\n"
+                "  always @(posedge clk) cnt <= cnt + 4'd1;\n"
+                "  always @(posedge clk) a_never3: assert (cnt != 4'd3);\n"
+                "endmodule\n",
+                encoding="utf-8",
+            )
+            r_no_in = fv_run_sby(
+                files=[str(sv_no_in)], top="gclk_only", mode="bmc", depth=8,
+                engine="abc bmc3", frontend="yosys_sv", keep_traces=True,
+            )
+            self.assertEqual(r_no_in["status"], "FAIL", r_no_in)
+            self.assertEqual(r_no_in["cex_step"], 3)
+            self.assertEqual(len(r_no_in["trace_files"]), 1, r_no_in)
+            self.assertTrue(r_no_in["failed_assertions"], r_no_in)
+            self.assertTrue(any("a_never3" in a.get("cell", "") for a in r_no_in["failed_assertions"]), r_no_in)
+            cex_no_in = fv_inspect_cex(vcd_path=r_no_in["trace_files"][0], signals=["cnt"])
+            self.assertTrue(cex_no_in["ok"], cex_no_in)
+
+            # Existing .sby file with `expect fail` also gets the WITNESS fix cleanly
+            sby_f = tmp / "gclk_reach.sby"
+            sby_f.write_text(
+                "[options]\nmode bmc\ndepth 8\nexpect fail\n\n"
+                "[engines]\nabc bmc3\n\n"
+                "[script]\nread -formal -sv gclk_only.sv\nprep -top gclk_only\n\n"
+                "[files]\ngclk_only.sv\n",
+                encoding="utf-8",
+            )
+            r_sby = fv_run_sby(sby_file=str(sby_f), keep_traces=True)
+            self.assertEqual((r_sby["status"], r_sby["expectation_met"]), ("FAIL", True), r_sby)
+            self.assertEqual(len(r_sby["trace_files"]), 1, r_sby)
+
+            # --- 3. Live abc bmc3 on internal undriven wire (aigsmt signal mismatch -> yosys sim recovery) ---
+            sv_undrv = tmp / "undrv_sub.sv"
+            sv_undrv.write_text(
+                "module sub_u(input logic clk, output logic [3:0] u);\n"
+                "  logic [3:0] undrv;\n"
+                "  assign u = undrv;\n"
+                "endmodule\n"
+                "module top_u(input logic clk, input logic rst);\n"
+                "  logic [3:0] u;\n"
+                "  sub_u u_sub(.clk(clk), .u(u));\n"
+                "  logic [3:0] q = 4'd0;\n"
+                "  always_ff @(posedge clk) q <= rst ? 4'd0 : u;\n"
+                "  always @(posedge clk) if (!rst) a_not_a: assert (q != 4'hA);\n"
+                "endmodule\n",
+                encoding="utf-8",
+            )
+            r_undrv = fv_run_sby(
+                files=[str(sv_undrv)], top="top_u", mode="bmc", depth=8,
+                engine="abc bmc3", frontend="slang", expect="fail", keep_traces=True,
+            )
+            self.assertEqual((r_undrv["status"], r_undrv["expectation_met"]), ("FAIL", True), r_undrv)
+            self.assertEqual(len(r_undrv["trace_files"]), 1, r_undrv)
+            self.assertTrue(r_undrv["failed_assertions"], r_undrv)
+            self.assertTrue(
+                any("a_not_a" in a.get("cell", "") or "check" in a.get("cell", "") for a in r_undrv["failed_assertions"]),
+                r_undrv["failed_assertions"],
+            )
+            self.assertTrue(
+                any("recovered and verified the VCD trace" in w for w in r_undrv["warnings"]),
+                r_undrv["warnings"],
+            )
+            cex_undrv = fv_inspect_cex(vcd_path=r_undrv["trace_files"][0], signals=["q", "rst"])
+            self.assertTrue(cex_undrv["ok"], cex_undrv)
+
+            # --- 4. Soundness: unverified replay discards VCD & still recovers assertion from .ywa/.json ---
+            fake_out = tmp / "fake_out"
+            (fake_out / "model").mkdir(parents=True)
+            (fake_out / "engine_0").mkdir(parents=True)
+            (fake_out / "model" / "design_prep.il").write_text("# dummy\n", encoding="utf-8")
+            (fake_out / "engine_0" / "trace_aiw.yw").write_text("{}\n", encoding="utf-8")
+            (fake_out / "model" / "design_aiger.ywa").write_text(
+                json.dumps({"asserts": [["\\a_ok"], ["\\u_sub", "\\a_target"]]}),
+                encoding="utf-8",
+            )
+            (fake_out / "model" / "design.json").write_text(
+                json.dumps(
+                    {
+                        "modules": [
+                            {
+                                "name": "top",
+                                "attributes": {"top": "00000000000000000000000000000001"},
+                                "cell_sorts": [
+                                    {"type": "sub_m", "cells": [{"name": "u_sub", "attributes": {}}]}
+                                ],
+                            },
+                            {
+                                "name": "sub_m",
+                                "attributes": {},
+                                "cell_sorts": [
+                                    {
+                                        "type": "$check",
+                                        "cells": [
+                                            {"name": "a_target", "attributes": {"src": "sub.sv:42.3-42.30"}}
+                                        ],
+                                    }
+                                ],
+                            },
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            for bad_summary, expected_note in (
+                ({"top": "top", "steps": 12, "assertions": []}, "did not trigger an assertion failure"),
+                (
+                    {
+                        "top": "top",
+                        "steps": 12,
+                        "assertions": [
+                            {"step": 5, "type": "$assume", "path": ["\\u_assume"], "src": "t.sv:1"},
+                            {"step": 12, "type": "$assert", "path": ["\\u_sub", "\\a_target"], "src": "sub.sv:42"},
+                        ],
+                    },
+                    "violated an assumption",
+                ),
+            ):
+                def _fake_sim(cmd, **kwargs):
+                    (fake_out / "engine_0" / "trace.vcd").write_text("$enddefinitions $end\n", encoding="utf-8")
+                    (fake_out / "engine_0" / "trace.json").write_text(json.dumps(bad_summary), encoding="utf-8")
+                    return RunResult(0, "", "", 0.01, False, list(cmd))
+
+                with mock.patch.object(sby_engine, "run_command", side_effect=_fake_sim):
+                    rec_vcd, rec_asserts, rec_notes = sby_engine._recover_abc_cex(
+                        fake_out, abc_cex_output=1, abc_cex_frame=12, keep_traces=True
+                    )
+                self.assertFalse(rec_vcd)
+                self.assertFalse((fake_out / "engine_0" / "trace.vcd").exists())
+                self.assertTrue(any(expected_note in n for n in rec_notes), rec_notes)
+                self.assertEqual(
+                    rec_asserts, [{"cell": "u_sub.a_target", "src": "sub.sv:42.3-42.30", "step": 12}]
+                )
+
+            p_abc = sby_engine._parse_sby_output(
+                'SBY 10:00:00 [t] engine_0: Output 2 of miter "m" was asserted in frame 19.\n'
+                "SBY 10:00:01 [t] DONE (ERROR, rc=16)\n"
+            )
+            self.assertEqual((p_abc["abc_cex_output"], p_abc["abc_cex_frame"]), (2, 19))
+
+            # --- 5. Remote script injects WITNESS wrapper cleanly with LF line endings + CLI summary check ---
+            r_script = sby_engine._build_remote_sby_script(fast_vcd=False, top="top_u", keep_traces=True)
+            self.assertIn("AI4FPV_REAL_WITNESS", r_script)
+            self.assertIn("_aiw_witness.py --verify-sim-summary", r_script)
+            self.assertIn("export WITNESS=", r_script)
+            self.assertNotIn("\r", r_script)
+
+            good_sj = tmp / "good_sim.json"
+            good_sj.write_text(
+                json.dumps(
+                    {
+                        "top": "top_u",
+                        "steps": 2,
+                        "assertions": [
+                            {"step": 2, "type": "$assert", "path": ["\\_witness_", "\\check_4"], "src": "top.sv:11.35"}
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cli_ok = subprocess.run(
+                [sys.executable, str(Path(witness_wrapper.__file__).resolve()), "--verify-sim-summary", str(good_sj)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(cli_ok.returncode, 0, cli_ok.stderr)
+            self.assertEqual(
+                sby_engine._parse_sby_output(cli_ok.stdout)["failed_assertions"],
+                [{"cell": "_witness_.check_4", "src": "top.sv:11.35", "step": 2}],
+            )
+        finally:
+            cleanup_all_retained()
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()
