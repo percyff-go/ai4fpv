@@ -639,6 +639,7 @@ class TestAI4FPVLocalE2E(unittest.TestCase):
             )
             self.assertTrue(pp["ok"])
             self.assertFalse(pp["all_proved"])
+            self.assertFalse(pp["all_selected_proved"])
             self.assertEqual(pp["total_properties"], 2)
             by_name = {p["property"]: p for p in pp["properties"]}
             self.assertIn(by_name["a_true_mirror"]["verdict"], ("PROVED", "TRIVIAL_PROVED"))
@@ -734,6 +735,31 @@ class TestAI4FPVLocalE2E(unittest.TestCase):
             self.assertIn(pp["run_id"], rep_verified["report_markdown"])
             self.assertIn("a_true_mirror", rep_verified["report_markdown"])
             self.assertIn("spec:REQ-1", rep_verified["report_markdown"])
+
+            # Rechecking only the passing assertion must not hide the failing run.
+            passing = by_name["a_true_mirror"]["index"]
+            args = dict(files=[str(f1_sv)], top="pp_mixed_out", fallback_engines=[])
+            partial = fv_prove_per_property(**args, property_indices=[passing, passing])
+            self.assertTrue(partial["all_selected_proved"])
+            self.assertFalse(partial["all_proved"])
+            self.assertEqual((partial["checked_properties"], partial["total_properties"]), (1, 2))
+            self.assertEqual(len(partial["properties"]), 1)
+            self.assertTrue(any("1/2" in w for w in partial["warnings"]))
+            report = fv_generate_report(
+                module_name="pp_mixed_out", run_ids=[partial["run_id"]], frontend="slang",
+                proof_type="PDR", bridging_status="None", parameters_used={}, production_extrapolation="n/a",
+                assumptions=[], property_sources={"a_true_mirror": "spec:REQ-1"},
+                cover_max_step=999, mutation_summary="manual mutation PASS",
+            )
+            self.assertTrue(report["verified_from_registry"])
+            self.assertIn(pp["run_id"], report["omitted_run_ids"])
+            self.assertIn("Partial proof scope", report["report_markdown"])
+            self.assertIn("1/2", report["report_markdown"])
+            self.assertNotIn("manual mutation PASS", report["report_markdown"])
+            self.assertIn("Max Cover Step**: N/A", report["report_markdown"])
+            for invalid in ([], [-1], [passing, 2]):
+                with self.assertRaisesRegex(ValueError, "property_indices"):
+                    fv_prove_per_property(**args, property_indices=invalid)
 
             rep_manual = fv_generate_report(
                 module_name="manual_only",
@@ -1325,6 +1351,7 @@ class TestAI4FPVLocalE2E(unittest.TestCase):
                 encoding="utf-8",
             )
             res = fv_run_sby(files=[str(sv)], top="stuck", mode="prove", depth=5, keep_traces=True)
+            self.assertTrue(res["induction_failed"])
             induct = [t for t in res.get("trace_files", []) if "induct" in Path(t).name]
             self.assertTrue(induct, f"expected an induction counterexample: {res}")
 
@@ -1866,8 +1893,13 @@ class TestAI4FPVLocalE2E(unittest.TestCase):
             self.assertEqual(err_res["status"], "ERROR")
             self.assertIn("invalid_mode", err_res["error"])
 
-            # 4. Cover-before-BMC automatic guard + report still expands per-file input_hashes
-            sv_cov = tmp / "r2_cov.sv"
+        finally:
+            cleanup_all_retained()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_21_cover_configuration_and_depth(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sv_cov = Path(tmp) / "r2_cov.sv"
             sv_cov.write_text(
                 "module fv_cov #(parameter int LIMIT = 15) (input logic clk, input logic rst);\n"
                 "  logic [3:0] c;\n"
@@ -1917,13 +1949,14 @@ class TestAI4FPVLocalE2E(unittest.TestCase):
             self.assertEqual(bmc_deep["status"], "PASS", bmc_deep)
             self.assertEqual(bmc_deep["warnings"], [])
 
-            # Different params after same-file cover PASS does not spam a false warning
+            # A scaled run cannot witness another configuration or set its depth threshold.
             bmc_alt_param = fv_run_sby(
                 files=[str(sv_cov)], top="fv_cov", mode="bmc", depth=cov_run["max_cover_step"],
                 params={"LIMIT": 14}, engine="smtbmc boolector", keep_traces=False,
             )
             self.assertEqual(bmc_alt_param["status"], "PASS", bmc_alt_param)
-            self.assertEqual(bmc_alt_param["warnings"], [])
+            self.assertTrue(any("different configuration" in w for w in bmc_alt_param["warnings"]))
+            self.assertFalse(any("does not exceed" in w for w in bmc_alt_param["warnings"]))
 
             # Report still expands full per-file input_hashes from the in-memory registry
             rep = fv_generate_report(
@@ -1932,9 +1965,14 @@ class TestAI4FPVLocalE2E(unittest.TestCase):
                 parameters_used={}, production_extrapolation="n/a", assumptions=[],
             )
             self.assertIn("r2_cov.sv", rep["input_hashes"])
-        finally:
-            cleanup_all_retained()
-            shutil.rmtree(tmp, ignore_errors=True)
+            self.assertNotIn("no listed cover PASS", rep["report_markdown"])
+            mixed = fv_generate_report(
+                module_name="fv_cov", run_ids=[cov_run["run_id"], bmc_alt_param["run_id"], bmc_shallow["run_id"]],
+                frontend="slang", proof_type="BMC", bridging_status="None",
+                parameters_used={}, production_extrapolation="n/a", assumptions=[],
+            )
+            self.assertIn("no listed cover PASS", mixed["report_markdown"])
+            self.assertIn("does not reach the matching cover step", mixed["report_markdown"])
 
     def test_22_cover_full_evidence_isolation_mut_engine_and_bmc_step(self) -> None:
         """Regressions from formal-verifier review (#1-#4):
@@ -2081,6 +2119,7 @@ class TestAI4FPVLocalE2E(unittest.TestCase):
             )
             self.assertEqual(p_interleaved["max_bmc_step"], 18)
             self.assertEqual(p_interleaved["in_progress_bmc_step"], 19)
+            self.assertTrue(p_interleaved["induction_failed"])
 
             p_abc = sby_engine._parse_sby_output(
                 "engine_0: 26 + : Var = 100. Cla = 200.\n"
@@ -2701,6 +2740,91 @@ class TestAI4FPVLocalE2E(unittest.TestCase):
         finally:
             cleanup_all_retained()
             shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_27_induction_verdict_requires_failure_evidence(self) -> None:
+        from fpv_mcp.sby_engine import _parse_sby_output
+
+        launch = (
+            'engine_0.induction: starting process "yosys-smtbmc -i --dump-vcd engine_0/trace_induct.vcd '
+            '--dump-yw engine_0/trace_induct.yw model.smt2"\n'
+        )
+        for suffix in (
+            "",
+            "engine_0.basecase: Status: failed\nDONE (FAIL, rc=2)",
+            "engine_0.induction: Temporal induction successful.\nDONE (PASS, rc=0)",
+            "engine_0.induction: Status: failed\nengine_1: Property proved\nDONE (PASS, rc=0)",
+        ):
+            with self.subTest(suffix=suffix):
+                self.assertFalse(_parse_sby_output(launch + suffix)["induction_failed"])
+        self.assertTrue(_parse_sby_output("Temporal induction failed!\nDONE (UNKNOWN, rc=4)")["induction_failed"])
+        summary = "engine_0 (smtbmc yices) returned FAIL for induction"
+        self.assertTrue(_parse_sby_output(launch, summary_text=summary)["induction_failed"])
+
+    def test_28_empty_proof_and_failed_cover_remain_visible(self) -> None:
+        from unittest.mock import patch
+
+        from fpv_mcp.run_registry import RunRegistry
+
+        reg = RunRegistry()
+        with patch("fpv_mcp.server.DEFAULT_REGISTRY", reg):
+            empty = fv_prove_per_property(files=[SYNC_FIFO], top="sync_fifo", fallback_engines=[])
+            self.assertFalse(empty["ok"])
+            self.assertFalse(empty["all_proved"])
+            failed = reg.record(
+                "fv_run_sby", result={"mode": "cover", "status": "FAIL", "max_cover_step": 12},
+                input_files=[SYNC_FIFO],
+            )
+            report = fv_generate_report(
+                module_name="sync_fifo", run_ids=[empty["run_id"], failed["run_id"]],
+                frontend="slang", proof_type="PDR", bridging_status="None",
+                parameters_used={}, production_extrapolation="n/a", assumptions=[],
+            )
+            self.assertIn("NO_ACTIVE_ASSERTIONS", report["report_markdown"])
+            self.assertIn("Max Cover Step**: N/A", report["report_markdown"])
+            self.assertEqual(report["omitted_run_ids"], [])
+
+    def test_29_fwft_wait_mutation_and_target_attribution(self) -> None:
+        """The demo and the published FWFT tracker must reject corruption between pops."""
+        doc = (REPO_ROOT / "skills" / "rtl-fpv-workflow" / "references" / "property_patterns.md").read_text(
+            encoding="utf-8"
+        )
+        tracker = doc.split("## 3. FIFO", 1)[1].split("```systemverilog\n", 1)[1].split("```", 1)[0]
+        wrapper = Path(FV_SYNC_FIFO).read_text(encoding="utf-8").split("// Symbolic single-item", 1)[0]
+        mutation = {
+            "file": "sync_fifo.sv",
+            "find": "assign rd_data = mem[rd_ptr];",
+            "replace": "assign rd_data = !empty && !rd_en ? ~mem[rd_ptr] : mem[rd_ptr];",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = Path(tmp) / "fwft.sv"
+            harness.write_text(
+                wrapper + "localparam int PTR_W = ADDR_W;\n"
+                + tracker.replace("localparam int RD_LAT = 2;", "localparam int RD_LAT = 0;")
+                + "\nendmodule\n", encoding="utf-8",
+            )
+            for path in (FV_SYNC_FIFO, str(harness)):
+                with self.subTest(harness=path):
+                    result = fv_check_mutation(
+                        files=[SYNC_FIFO, path], top="fv_sync_fifo", depth=8, engine="abc bmc3",
+                        mutations=[dict(mutation, expected_assertion="a_fwft_wait")],
+                    )
+                    self.assertTrue(result["ok"], result)
+                    self.assertEqual(result["unverified_caught"], 0)
+
+        mixed = fv_check_mutation(
+            files=[SYNC_FIFO, FV_SYNC_FIFO], top="fv_sync_fifo", depth=8,
+            mutations=[mutation, dict(mutation, expected_assertion="a_fwft"), dict(mutation, file="missing.sv")],
+        )
+        self.assertFalse(mixed["ok"])
+        self.assertEqual((mixed["caught"], mixed["unverified_caught"], mixed["total_mutations"]), (1, 1, 3))
+        self.assertEqual(
+            [r["verdict"] for r in mixed["results"]], ["CAUGHT", "WRONG_ASSERTION_CAUGHT", "FILE_NOT_FOUND"]
+        )
+        report = fv_generate_report(
+            module_name="sync_fifo", run_ids=[mixed["run_id"]], frontend="slang", proof_type="BMC",
+            bridging_status="None", parameters_used={}, production_extrapolation="n/a", assumptions=[],
+        )
+        self.assertTrue(any("expected_assertion" in w for w in report["warnings"]))
 
 
 if __name__ == "__main__":

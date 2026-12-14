@@ -118,10 +118,15 @@ def diff_input_snapshots(
     return diffs
 
 
-def _norm_config(params: Optional[dict[str, Any]], defines: Optional[Sequence[str]]) -> tuple[tuple[tuple[str, str], ...], tuple[str, ...]]:
-    norm_params = tuple(sorted((str(k), str(v)) for k, v in (params or {}).items()))
-    norm_defines = tuple(sorted({str(d).strip() for d in (defines or ()) if str(d).strip()}))
-    return norm_params, norm_defines
+def _cover_step(rec: dict[str, Any]) -> Optional[int]:
+    res = rec["result"]
+    if (
+        rec["tool"] == "fv_run_sby" and res.get("mode") == "cover" and res.get("status") == "PASS"
+        and res.get("expectation_met") is not False and not rec.get("inputs_modified_during_run")
+        and res.get("max_cover_step") is not None
+    ):
+        return int(res["max_cover_step"])
+    return None
 
 
 def _sby_status_label(res: dict[str, Any]) -> str:
@@ -285,32 +290,20 @@ class RunRegistry:
         self,
         input_digest: Optional[str],
         *,
-        top: Optional[str] = None,
-        params: Optional[dict[str, Any]] = None,
-        defines: Optional[Sequence[str]] = None,
+        metadata: dict[str, Any],
     ) -> dict[str, Any]:
-        """Check whether this session already recorded a valid `mode='cover'` PASS on the same inputs."""
-        if not input_digest:
-            return {"any_cover_pass": False, "same_config_max_cover_step": None}
-        want_cfg = _norm_config(params, defines)
+        """A scaled or differently constrained model cannot witness the requested configuration."""
         any_pass = False
         same_cfg_max: Optional[int] = None
         with self._lock:
             for rec in self._records.values():
-                if rec.get("inputs_modified_during_run"):
+                if not input_digest or rec.get("input_digest") != input_digest:
                     continue
-                if rec.get("tool") != "fv_run_sby" or rec.get("input_digest") != input_digest:
-                    continue
-                res = rec.get("result") or {}
-                if res.get("mode") != "cover" or res.get("status") != "PASS":
-                    continue
-                meta = rec.get("metadata") or {}
-                if top and meta.get("top") and meta.get("top") != top:
+                step = _cover_step(rec)
+                if step is None:
                     continue
                 any_pass = True
-                rec_cfg = _norm_config(meta.get("params"), meta.get("defines"))
-                if rec_cfg == want_cfg and res.get("max_cover_step") is not None:
-                    step = int(res["max_cover_step"])
+                if rec.get("metadata") == metadata:
                     same_cfg_max = step if same_cfg_max is None else max(same_cfg_max, step)
         return {"any_cover_pass": any_pass, "same_config_max_cover_step": same_cfg_max}
 
@@ -370,9 +363,23 @@ class RunRegistry:
                 f"{' or prior_manifests' if prior_manifests else ''}: {missing}"
             )
 
+        selected = set(run_ids)
+        digests = {r["input_digest"] for r in records if r.get("input_digest")}
+        with self._lock:
+            omitted_run_ids = [
+                rid for rid, rec in (external | self._records).items()
+                if rid not in selected and rec.get("input_digest") in digests
+            ]
+        covers = [(r, step) for r in records if (step := _cover_step(r)) is not None]
+        scope_warnings: list[str] = []
+        if omitted_run_ids:
+            scope_warnings.append(
+                f"{len(omitted_run_ids)} unlisted run(s) share the same input files and hashes. "
+                f"Review for relevant failures or different configurations: {', '.join(omitted_run_ids[:8])}."
+            )
+
         rows: list[dict[str, Any]] = []
         frontends: list[str] = []
-        max_cover_step: Optional[int] = None
         mutation_notes: list[str] = []
         trace_paths: list[str] = []
         trace_entries: list[dict[str, str]] = []
@@ -408,11 +415,29 @@ class RunRegistry:
                     trace_paths.append(tp)
                 trace_entries.append({"run_id": rid, "path": tp})
 
+            check_reachability = (
+                tool == "fv_prove_per_property" and res.get("properties")
+            ) or (
+                tool == "fv_run_sby" and res.get("mode") in ("bmc", "prove") and res.get("status") == "PASS"
+            )
+            if check_reachability and rec.get("metadata") and rec.get("input_digest") and not is_invalid:
+                covered_step = max(
+                    (step for c, step in covers
+                     if c.get("input_digest") == rec["input_digest"] and c.get("metadata") == rec["metadata"]),
+                    default=None,
+                )
+                if covered_step is None:
+                    scope_warnings.append(
+                        f"`{rid}` has no listed cover PASS with a recorded witness on the same inputs and configuration. "
+                        "Check reachability separately."
+                    )
+                elif res.get("mode") == "bmc" and res.get("depth") is not None and res["depth"] <= covered_step:
+                    scope_warnings.append(
+                        f"`{rid}` BMC depth {res['depth']} does not reach the matching cover step {covered_step}."
+                    )
+
             if tool == "fv_run_sby":
                 mode = res.get("mode", "sby")
-                if mode == "cover" and not is_invalid and res.get("max_cover_step") is not None:
-                    mcs = int(res["max_cover_step"])
-                    max_cover_step = mcs if max_cover_step is None else max(max_cover_step, mcs)
                 rows.append(
                     {
                         "run_id": rid,
@@ -424,7 +449,20 @@ class RunRegistry:
                     }
                 )
             elif tool == "fv_prove_per_property":
-                for p in res.get("properties", []):
+                props = res.get("properties", [])
+                if not props:
+                    status = res.get("verdict") or ("ERROR" if res.get("error") else "NO_RESULTS")
+                    scope_warnings.append(f"`{rid}` returned no property results ({status}); no proof can be claimed.")
+                    rows.append({
+                        "run_id": rid, "name": "per-property proof", "mode": res.get("stage", "per-property"),
+                        "status": status + inv_suffix, "depth_or_time": "-", "is_property": False,
+                    })
+                elif res.get("total_properties") is not None and len(props) < res["total_properties"]:
+                    scope_warnings.append(
+                        f"Partial proof scope for `{rid}`: checked {len(props)}/{res['total_properties']} "
+                        "active assertions. Unselected assertions have no verdict in this run."
+                    )
+                for p in props:
                     rows.append(
                         {
                             "run_id": rid,
@@ -481,9 +519,11 @@ class RunRegistry:
                 )
             elif tool == "fv_check_mutation":
                 if "detection_rate_pct" in res:
+                    undecided = res.get("undecided", 0)
                     mutation_notes.append(
                         f"[{rid}] random: caught={res.get('caught')}/{res.get('sampled_mutations')} "
-                        f"({res.get('detection_rate_pct')}%, baseline={res.get('baseline_status', res.get('verdict'))})"
+                        f"({res.get('detection_rate_pct')}% of decided, undecided={undecided}, "
+                        f"baseline={res.get('baseline_status', res.get('verdict'))})"
                         + (" [INVALID]" if is_invalid else "")
                     )
                     rows.append(
@@ -492,11 +532,19 @@ class RunRegistry:
                             "name": f"mutation:random({res.get('target_module', '')})",
                             "mode": f"abc bmc3 (depth={res.get('bmc_depth', '-')})",
                             "status": (res.get("verdict") or f"{res.get('detection_rate_pct', 0)}%") + inv_suffix,
-                            "depth_or_time": f"caught={res.get('caught')}, escaped={res.get('escaped')}",
+                            "depth_or_time": f"caught={res.get('caught')}, escaped={res.get('escaped')}, undecided={undecided}",
                             "is_property": False,
                         }
                     )
                 else:
+                    unverified = res.get("unverified_caught", 0)
+                    status = "PASS" if res.get("ok") else (res.get("verdict") or "FAIL")
+                    if unverified:
+                        if res.get("ok"):
+                            status = "UNVERIFIED_TARGET"
+                        scope_warnings.append(
+                            f"`{rid}` counted {unverified} caught mutation(s) without an `expected_assertion`."
+                        )
                     mutation_notes.append(
                         f"[{rid}] targeted: caught={res.get('caught')}/{res.get('total_mutations')} "
                         f"(ok={res.get('ok')}, baseline={res.get('baseline_status', res.get('verdict'))})"
@@ -507,7 +555,7 @@ class RunRegistry:
                             "run_id": rid,
                             "name": "mutation:targeted",
                             "mode": "sby",
-                            "status": ("PASS" if res.get("ok") else (res.get("verdict") or "FAIL")) + inv_suffix,
+                            "status": status + inv_suffix,
                             "depth_or_time": f"caught={res.get('caught')}/{res.get('total_mutations')}",
                             "is_property": False,
                         }
@@ -532,7 +580,9 @@ class RunRegistry:
             "records": records,
             "rows": rows,
             "frontends": frontends,
-            "max_cover_step": max_cover_step,
+            "max_cover_step": max((step for _, step in covers), default=None),
+            "omitted_run_ids": omitted_run_ids,
+            "scope_warnings": scope_warnings,
             "mutation_summary": "; ".join(mutation_notes) if mutation_notes else None,
             "input_hashes": all_hashes,
             "input_drift": input_drift,
@@ -586,6 +636,8 @@ class RunRegistry:
                     "input_hashes": summary["input_hashes"],
                     "input_drift": summary["input_drift"],
                     "invalid_runs": summary["invalid_runs"],
+                    "omitted_run_ids": summary["omitted_run_ids"],
+                    "scope_warnings": summary["scope_warnings"],
                     "exported_traces": exported_traces,
                     "runs": summary["records"],
                 },

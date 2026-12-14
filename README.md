@@ -1,9 +1,9 @@
-# AI4FPV (`v1.0.0`) — Thin MCP + Strong Skill for RTL Formal Verification
+# AI4FPV (`v1.1.0`) — Evidence-driven RTL Formal Verification
 
 **AI4FPV** lets an AI coding agent (Claude Code, GitHub Copilot CLI, Cursor, or any MCP client) run RTL formal verification with the open-source **OSS CAD Suite** (`SymbiYosys`, `Yosys/Slang`, `ABC`, `Bitwuzla`, `Boolector`, `Yices`, `Z3`, `Pono`). It has two parts:
 
 - an **MCP server** (`fpv-mcp`: 15 tools, 6 skill resources, 4 workflow prompts) that runs `sby` and friends in isolated work directories and returns structured results plus the exact script it executed;
-- a **skill** (`rtl-fpv-workflow`) that tells the agent how to use those tools without drawing wrong conclusions: cover before BMC, induction counterexamples are not bugs, and so on.
+- a **skill** (`rtl-fpv-workflow`) that helps the agent turn requirements into checks, choose a proof strategy, and distinguish a bounded result from an unbounded proof.
 
 It is a transparent helper around mature upstream tools, not an automated sign-off platform.
 
@@ -73,7 +73,7 @@ The skill is installed as a link to this folder, so updating the folder updates 
 
 ## First Use
 
-Ask the agent, for example: *"Formally verify `examples/demo_fifo/sync_fifo.sv` with the harness `fv_sync_fifo.sv`."* It should load the `rtl-fpv-workflow` skill, call `fv_env_check`, then run cover, BMC and a per-property proof. `examples/demo_fifo` also contains a refactored FIFO for RTL-vs-RTL equivalence checking.
+Ask the agent, for example: *"Formally verify `examples/demo_fifo/sync_fifo.sv` with the harness `fv_sync_fifo.sv`. Check that the head is correct even while waiting for a read."* The FIFO is first-word fall-through: a check only on the pop cycle misses corruption during stalls. The example also contains a refactored FIFO for RTL-vs-RTL equivalence checking.
 
 To check the installation yourself, without an agent:
 ```powershell
@@ -92,16 +92,23 @@ About one minute; needs only the OSS CAD Suite.
 | `fv_run_sby` | Isolated SBY run (existing `.sby`, or files + probes/cutpoints, `skip`, `extra_options`); `background=True` for long runs; reports `expectation_met` for `expect fail` tasks |
 | `fv_job_status` | Poll a background job: step reached so far, or the final result (`wait_sec` to block) |
 | `fv_job_cancel` | Cancel a background job and kill its process tree |
-| `fv_prove_per_property` | One elaboration, then each assertion proved separately (ABC PDR, fallback `abc dprove` / `pono`, and `rIC3` where installed or on the SSH host); `reuse_proved=True` retries open ones with the proved ones as constraints; each result carries `src` (`file:line`) |
+| `fv_prove_per_property` | One elaboration, then independent assertion cones (ABC PDR, fallback `abc dprove` / `pono`, and `rIC3` where installed or on the SSH host). For mutually inductive assertions try `fv_run_sby(mode="prove")` instead. |
 | `fv_verify_certificate` | Check an inductive invariant you propose for one assertion (SMT-LIB `define-fun` only; z3 or bitwuzla); names the failed obligation and the state values of one failing case |
 | `fv_inspect_cex` | Counterexample VCD as a Markdown table: one row per clock cycle, caller-ordered columns, step windows |
 | `fv_run_sec_rtl` | RTL-vs-RTL sequential equivalence (multi-clock/reset, `valid_qualified_outputs`, counterexample VCD) |
 | `fv_run_sec_netlist` | RTL-vs-Synplify `.vm` equivalence with primitive audit; omit `synplify_vm_file` to auto-synthesize via Synplify Pro in one step; refuses unmodelled hard macros |
 | `fv_check_mutation` | Targeted or random mutation check: can the assertions fail at all? |
 | `fv_export_yosys_netlist` | Yosys netlist for simulation bridging |
-| `fv_generate_report` | Sign-off report filled in from the server's run records |
+| `fv_generate_report` | Evidence report with warnings for partial selections, missing matching covers, omitted runs and changed inputs |
 
 Every proving tool returns `generated_sby` / `generated_ys`, the script it ran, so results can be reproduced with plain `sby` / `yosys`.
+
+## Reading evidence
+
+- **Scope:** `fv_prove_per_property(property_indices=[...])` uses zero-based indices from this elaboration. Duplicates run once; empty or out-of-range selections are rejected. For subset callers, use `all_selected_proved` and `checked_properties` for the selection. `all_proved` now requires every active assertion in `total_properties`. No active assertions is not a proof.
+- **Reachability:** an unreached cover may need a deeper search. BMC `PASS` covers only the checked prefix; a cover from another configuration does not establish reachability here. A failed induction step alone is not a reachable bug.
+- **Mutation:** use `expected_assertion` with an exact label or hierarchical suffix, not a substring. Review `unverified_caught` and undecided mutants before trusting a detection rate.
+- **Reports:** `verified_from_registry` means the server supplied the results, not that all requirements passed. With `run_ids`, manual cover and mutation summaries are ignored. Review `warnings` and `omitted_run_ids` for other known runs with the same hashed inputs, possibly under different settings. Declare all dependencies explicitly: file hashes do not discover transitive includes or the RTL behind a standalone `.sby`.
 
 ## MCP Resources & Prompts
 
@@ -163,7 +170,7 @@ Copy or link `skills\rtl-fpv-workflow` into the agent's skills directory (`~/.cl
 | `skills\rtl-fpv-workflow\` | `SKILL.md` (rules + workflow) and 5 reference guides (patterns, solvers, SEC, certificates, sign-off) |
 | `examples\demo_fifo\` | Self-contained formal verification and equivalence-checking demo |
 | `scripts\` | `install_ai4fpv.cmd` / `.ps1` |
-| `tests\test_fpv_mcp.py` | 24 end-to-end suites; also the installation self-check |
+| `tests\test_fpv_mcp.py` | End-to-end and evidence regression tests; also the installation self-check |
 | `FEEDBACK_TEMPLATE.md` | How to report a problem |
 | `LICENSE` | MIT License |
 

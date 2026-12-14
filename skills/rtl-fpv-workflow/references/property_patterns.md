@@ -36,6 +36,8 @@ end
 
 Instead of duplicating a full FIFO memory in the harness (which doubles FFs!), track ONE symbolic item chosen on an arbitrary cycle.
 
+For first-word fall-through (FWFT), the head must be visible whenever the FIFO is nonempty, **including cycles without a pop**. Test this separately: invert `rd_data` only when `!empty && !rd_en` in a temporary copy. A pop-only assertion will miss it. If a zero-latency interface guarantees data only during a read, omit the FWFT wait check and its cover.
+
 > **Slang Portability Warning**: Yosys's `(* anyconst *)` attribute on an undriven internal wire is NOT a standard SystemVerilog attribute and can be ignored by `read_slang` (leaving it as a per-cycle free variable!). For portable proofs across `slang`, native Yosys, and commercial FPV tools, use a free top-level `input logic f_capture_en` and latch `wr_data` into `f_tracked_data` (or declare a top-level `input` constrained by `assume ($stable(f_const))`):
 
 ```systemverilog
@@ -73,7 +75,7 @@ always @(posedge clk) begin
 end
 
 // Parameterized read-latency output checker (`RD_LAT` cycles after `f_pop`):
-//   - RD_LAT == 0: FWFT / zero-latency combinational read (compare on the pop cycle directly)
+//   - RD_LAT == 0: FWFT (compare both while waiting and on the pop cycle)
 //   - RD_LAT == 1: 1-cycle registered read
 //   - RD_LAT == 2: 2-cycle registered read (memory output register enabled)
 // Take RD_LAT from the FIFO you instantiate; a wrong value shows up as a false data mismatch.
@@ -87,6 +89,11 @@ generate
     if (RD_LAT == 0) begin : g_rd_lat0
         assign f_expect_valid = f_pop_hit;
         assign f_expect_data  = f_tracked_data;
+        wire f_wait = f_tracked && (f_addr == 0) && !empty && !rd_en;
+        always @(posedge clk) if (rst_n) begin
+            a_fwft_wait:    assert (!f_wait || rd_data == f_tracked_data);
+            c_tracked_wait: cover (f_wait);
+        end
     end else begin : g_rd_latn
         logic              f_v_pipe [0:RD_LAT-1];
         logic [DATA_W-1:0] f_d_pipe [0:RD_LAT-1];

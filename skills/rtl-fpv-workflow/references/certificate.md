@@ -4,12 +4,7 @@
 
 ## When to use it
 
-Only after these have failed on the property, in this order:
-
-1. `fv_prove_per_property`, also with `reuse_proved=True`.
-2. Helper invariants written as `h_*` assertions in the harness (`solver_escalation.md` §5), proved by `fv_prove_per_property` or `fv_run_sby(mode="prove")`.
-
-A certificate is the next step when the invariant is known but the engines cannot close it: the induction step is one large query that times out, or the invariant needs integer arithmetic or a sum over memory words that is awkward in SystemVerilog. It costs more to write than `h_*` assertions and is harder for a colleague to read, so do not start with it.
+Check a supplied certificate directly, or use one when an invariant needs integer arithmetic, a sum over memory entries or smaller ordered proof obligations. If a few `h_*` assertions suffice, joint induction is usually simpler and can give a trace. A certificate returns state values, not a trace.
 
 ## What you write
 
@@ -39,7 +34,7 @@ Names in the model (`<top>` is the harness module; the design is flattened, so p
 (ite (|<top>_n <path>| s) #b1 #b0)       ; a 1-bit signal as a bit-vector
 ```
 
-Do not guess a name. Pass `model_out="model.smt2"` once and search that file: every usable signal has a line `; yosys-smt2-wire <path> <width>`, every memory `; yosys-smt2-memory <path> ...`, every assertion `; yosys-smt2-assert <index> <name>`. A signal that `opt` removed is not there: observe it through a `probes` entry, as in any other run.
+Do not guess a name. Pass `model_out="model.smt2"` once and search that file: every usable signal has a line `; yosys-smt2-wire <path> <width>`, every memory `; yosys-smt2-memory <path> ...`, every assertion `; yosys-smt2-assert <index> <name>`. Match the target by label: indices can change between AIGER and SMT exports, even for the same sources. A signal that `opt` removed is not there: observe it through a `probes` entry, as in any other run.
 
 Function names must be plain identifiers that neither SMT-LIB nor the model uses. Helper functions of any signature are allowed and keep the invariant readable; every function of one state is evaluated for you when an obligation fails.
 
@@ -65,7 +60,7 @@ Most hard hardware proofs that stall IC3/k-induction reduce to a compact, quanti
 |---|---|---|
 | `reset safety k`, k = 0..`warmup` | the property holds k steps after reset | `DISPROVED`: a reachable violation. Stop writing lemmas; reproduce with `fv_run_sby(mode="bmc", depth=k+1)` and triage it as a `bmc_cex`. |
 | `invariant initiation` | the invariant holds `warmup` steps after reset | The invariant is wrong for the reset state, or reset takes longer than `warmup` steps. `state_values` is that reachable state. |
-| `target in next frame` | invariant in x, x → y ⇒ property in y | If x is unreachable, the invariant is too weak: add what is unreachable about x. If nothing about x is unreachable, the property is false: run BMC deeper than `warmup`. |
+| `target in next frame` | invariant in x, x → y ⇒ property in y | The proposed invariant admits a violating transition. Strengthen it or reproduce the failure from reset; do not assume x is reachable. |
 | each step lemma | invariant in x, x → y → z, earlier lemmas ⇒ this lemma | The lemma is false as written, or needs a conjunct of the invariant that is missing. |
 | `invariant consecution` | invariant in x, x → y → z, all lemmas ⇒ invariant in y | Not inductive. Compare x and y: usually a guard is missing (control state, valid bit, mask bit). |
 

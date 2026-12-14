@@ -35,9 +35,9 @@ mcp = _MCPServerBase(
     instructions=(
         "AI4FPV: Deterministic RTL Formal Verification MCP Server built on OSS CAD Suite "
         "(Yosys/Slang, SymbiYosys, ABC, Bitwuzla/Boolector/Yices/Z3/Pono). "
-        "Follow the rtl-fpv-workflow skill: analyze COI first, run cover before BMC, "
-        "use per-property ABC PDR before monolithic prove, inspect CEX traces via fv_inspect_cex, "
-        "and gate sign-off with mutation checks and semantic bridging."
+        "Check specification coverage and assumptions, distinguish bounded checks from proofs, "
+        "and choose joint induction or per-property PDR to suit the design. "
+        "Use rtl-fpv-workflow for evidence, counterexamples, mutation and sign-off guidance."
     ),
 )
 
@@ -296,6 +296,29 @@ def fv_run_synplify(
     return res
 
 
+def _proof_metadata(
+    top: Optional[str],
+    files: Optional[list[str]],
+    frontend: str,
+    params: Optional[dict[str, Any]],
+    defines: Optional[list[str]],
+    include_dirs: Optional[list[str]],
+    probes: Optional[dict[str, str]],
+    post_mem_probes: Optional[dict[str, str]],
+    cutpoints: Optional[list[str]],
+    async2sync: bool,
+    multiclock: bool = False,
+) -> dict[str, Any]:
+    # The input digest alone omits elaboration options, HDL order and probe bindings.
+    return {
+        "top": top, "frontend": frontend, "params": params or {}, "defines": defines or [],
+        "hdl_order": [Path(f).name for f in files or []],
+        "include_dirs": [str(Path(p).resolve()) for p in include_dirs or []],
+        "probes": probes or {}, "post_mem_probes": post_mem_probes or {}, "cutpoints": cutpoints or [],
+        "async2sync": async2sync, "multiclock": multiclock,
+    }
+
+
 @_cancellable_tool
 def fv_run_sby(
     sby_file: Optional[str] = None,
@@ -391,16 +414,17 @@ def fv_run_sby(
     if sby_file:
         in_files.append(sby_file)
 
-    run_meta = {
-        "top": top,
-        "params": dict(params) if params else {},
-        "defines": list(defines) if defines else [],
-        "task": task,
-    }
-
     def _run(control: Optional[RunControl] = None) -> dict[str, Any]:
         pre_entries = hash_input_paths(in_files)
         res = run_sby(**kwargs, control=control)
+        run_meta = _proof_metadata(
+            top, files, res["frontend"], params, defines, include_dirs, probes, post_mem_probes,
+            cutpoints, async2sync, multiclock,
+        )
+        if sby_file:
+            run_meta["task"] = task
+        if extra_options:
+            run_meta["extra_options"] = extra_options
         rec_info = DEFAULT_REGISTRY.record(
             "fv_run_sby",
             result=res,
@@ -410,34 +434,28 @@ def fv_run_sby(
             config=DEFAULT_CONFIG,
         )
         res.update(rec_info)
-        # Warn if a BMC PASS had no prior cover PASS on these inputs in this session,
-        # or if a same-config cover PASS had max_cover_step >= BMC depth.
         if (
             res.get("mode") == "bmc"
             and res.get("status") == "PASS"
             and res.get("expected_status") == "pass"
             and rec_info.get("input_digest")
         ):
-            cov = DEFAULT_REGISTRY.prior_cover_summary(
-                rec_info["input_digest"],
-                top=top,
-                params=params,
-                defines=defines,
-            )
+            cov = DEFAULT_REGISTRY.prior_cover_summary(rec_info["input_digest"], metadata=run_meta)
+            mcs = cov["same_config_max_cover_step"]
             cov_warn: Optional[str] = None
             if not cov["any_cover_pass"]:
                 cov_warn = (
-                    "No prior `mode='cover'` PASS was recorded for these input files in this session; "
-                    "BMC PASS can be vacuous if assumptions over-constrain the harness. "
-                    "Run `mode='cover'` to confirm scenarios are reachable."
+                    "No prior `mode='cover'` PASS with a recorded witness for these inputs. "
+                    "Check reachability of the relevant scenarios before relying on this bounded result."
                 )
-            elif (
-                required_min_depth is None
-                and cov["same_config_max_cover_step"] is not None
-                and res.get("depth") is not None
-                and int(res["depth"]) <= int(cov["same_config_max_cover_step"])
+            elif mcs is None:
+                cov_warn = (
+                    "Prior cover evidence is for a different configuration. "
+                    "Recheck reachability with the same model and settings."
+                )
+            elif res.get("depth") is not None and int(res["depth"]) <= mcs and (
+                required_min_depth is None or int(res["depth"]) > required_min_depth
             ):
-                mcs = int(cov["same_config_max_cover_step"])
                 cov_warn = (
                     f"BMC depth ({res['depth']}, max checked step {int(res['depth']) - 1}) does not exceed "
                     f"the max_cover_step ({mcs}) recorded for this configuration in this session; "
@@ -665,26 +683,15 @@ def fv_prove_per_property(
     target: str = "local",
 ) -> dict[str, Any]:
     """
-    Elaborate ONCE into a folded AIGER (+ optional BTOR) model, then prove every assertion independently
-    in parallel using ABC (`cone -O k -R 1; scleanup; pdr`).
-    For any assertion that returns UNDECIDED or TIMEOUT, automatically retries that single assertion via
-    `fallback_engines` (default when omitted: `["abc dprove", "pono ic3bits"]`; pass `[]` to disable).
-    rIC3 is one more engine where it is installed: Linux builds of the OSS CAD Suite have it, the
-    Windows build does not. Installed locally, it is in the default list; it runs right after PDR,
-    before the other fallback engines, on each open assertion's own cone. `target="testhost"` runs rIC3 (only rIC3) on
-    the SSH host instead; use it only when the user asked for the remote host. If rIC3 cannot run,
-    `warnings` says so and the other engines proceed as usual.
-    With `reuse_proved=True`, assertions still open after that are retried with the assertions
-    already proved in this call added as constraints (up to 3 rounds). Use it when the harness has
-    helper invariants (`h_*`): a property can then rest on helpers that were proved on their own.
-    It does not help a group of invariants that only hold together (use fv_run_sby mode="prove"
-    for those), and on a harness without helpers it has not proved anything new so far, while
-    each round can cost one more per-property timeout for every open assertion; hence off by
-    default. A result obtained this way has `reuse_round`, and `reuse_of_proved.rounds` lists
-    what was assumed in each round.
-    Each result has `property` (the label, or a generated name such as `$18` for an unlabelled
-    assertion) and `src` (`file:line`). `src` is null only when the frontend recorded no location:
-    slang does this for assertions produced by a macro; use frontend="yosys_sv" to locate those.
+    Elaborate once and prove independent assertion cones in parallel with ABC PDR.
+    `property_indices` selects zero-based indices in this elaboration only. `all_selected_proved`
+    refers to that selection. `all_proved` requires every active assertion; compare `checked_properties`
+    with `total_properties`. Neither covers requirements missing from the harness.
+    Results include the property label and `src` (may be absent for macros under slang).
+    Only open assertions retry via rIC3 when installed, `abc dprove`, then `pono ic3bits`;
+    `fallback_engines=[]` disables retries. `target="testhost"` offloads rIC3 only; ask first.
+    `reuse_proved=True` retries with previously proved helpers as constraints for up to 3 rounds.
+    For mutually inductive assertions, prefer `fv_run_sby(mode="prove")`.
     """
     if fallback_engines is None:
         # Where rIC3 is installed next to the other tools it is part of the default list.
@@ -719,6 +726,10 @@ def fv_prove_per_property(
             result=res,
             input_files=in_files,
             pre_input_files=pre_entries,
+            metadata=_proof_metadata(
+                top, files, res.get("frontend", frontend), params, defines, include_dirs, probes,
+                post_mem_probes, cutpoints, async2sync,
+            ),
             config=DEFAULT_CONFIG,
         )
     )
@@ -1053,6 +1064,8 @@ def fv_check_mutation(
     """
     Mutation quality gate to expose vacuous or overly weak formal properties.
       - strategy='targeted': inject explicit mutations (`mutations` list) and assert every one FAILs.
+        Give each mutation a file, find, replace and exact `expected_assertion` label/path.
+        Without the label any failure counts as caught but is reported as `unverified_caught`.
         Runs via SBY with `engine` (default 'smtbmc bitwuzla'), `mode`, `async2sync`, and `multiclock`.
       - strategy='random': sample `num_mutations` Yosys mutations on `target_module` and report detection rate
         plus ALL escaped/undecided mutants untruncated (`escaped_details` / `undecided_details`).
@@ -1206,6 +1219,8 @@ def fv_generate_report(
     Pass `run_ids` (returned by fv_run_sby / fv_prove_per_property / fv_run_sec_* / fv_check_mutation)
     so the results table, input file SHA-256 hashes, cover depth, and mutation summary are filled in
     by the server from its own records of those runs instead of being typed by the caller.
+    `verified_from_registry` means provenance only, NOT sign-off. Review `warnings` for partial proofs,
+    missing matching covers and `omitted_run_ids` sharing the same input digests.
     To carry runs across server restarts, either set `FPV_REGISTRY_PATH` (append-only JSONL registry)
     or pass previously exported `evidence_manifest.json` files via `prior_manifests`.
     If an input file changed between listed runs (`input_drift`) or WHILE a single run was executing
@@ -1233,16 +1248,8 @@ def fv_generate_report(
     cleaned = cleanup_all_retained() if cleanup_temp_traces else 0
 
     eff_frontend = ", ".join(reg_summary["frontends"]) if (reg_summary and reg_summary["frontends"]) else frontend
-    eff_cover_max = (
-        reg_summary["max_cover_step"]
-        if (reg_summary and reg_summary["max_cover_step"] is not None)
-        else cover_max_step
-    )
-    eff_mutation = (
-        reg_summary["mutation_summary"]
-        if (reg_summary and reg_summary["mutation_summary"])
-        else mutation_summary
-    )
+    eff_cover_max = reg_summary["max_cover_step"] if reg_summary else cover_max_step
+    eff_mutation = reg_summary["mutation_summary"] if reg_summary else mutation_summary
 
     spec_count = 0
     impl_count = 0
@@ -1262,8 +1269,8 @@ def fv_generate_report(
         "",
         (
             f"> **Evidence Provenance**: results table filled in by the MCP server from its records of "
-            f"`run_ids={run_ids}`{restored_note}. Only the listed runs are shown; to re-check a result "
-            "independently, re-run the tool on the hashed inputs."
+            f"`run_ids={run_ids}`{restored_note}. Only the listed runs are shown. "
+            "Registry binding does not establish specification coverage or sign-off."
             if verified_binding
             else "> **Evidence Provenance**: UNVERIFIED MANUAL SUMMARY (no `run_ids` supplied — tool verdicts were authored manually and are NOT bound to actual runs!)"
         ),
@@ -1283,6 +1290,11 @@ def fv_generate_report(
     drift = reg_summary["input_drift"] if reg_summary else []
     invalid_runs = reg_summary["invalid_runs"] if reg_summary else []
     warnings: list[str] = []
+    if reg_summary:
+        warnings.extend(reg_summary["scope_warnings"])
+        if cover_max_step is not None or mutation_summary is not None:
+            warnings.append("Manual cover and mutation summaries are ignored when `run_ids` are supplied.")
+        lines.extend(f"- **WARNING - {warning}**" for warning in warnings)
     if reg_summary and reg_summary["input_hashes"]:
         drifted = {d["file"] for d in drift}
         hash_str = ", ".join(
@@ -1399,6 +1411,7 @@ def fv_generate_report(
         "ok": True,
         "verified_from_registry": verified_binding,
         "bound_run_ids": list(run_ids or []),
+        "omitted_run_ids": reg_summary["omitted_run_ids"] if reg_summary else [],
         "restored_run_ids": restored_ids,
         "input_hashes": reg_summary["input_hashes"] if reg_summary else {},
         "input_drift": drift,
@@ -1505,12 +1518,14 @@ def prompt_verify_rtl(files: str, top: str, spec_summary: str = "") -> str:
     return (
         f"Formally verify RTL module `{top}` from files: {files}.{spec_block}\n"
         "Follow the AI4FPV workflow (`ai4fpv://skill/rtl-fpv-workflow`):\n"
-        "1. Call `fv_env_check()` and `fv_analyze_design` first; check FF counts, missing modules, and semantic hazards.\n"
-        "2. Write a standalone harness `fv_<top>.sv` (never modify DUT RTL; observe internals with `probes`/`post_mem_probes`).\n"
-        "3. Run `fv_run_sby(mode='cover')` first and confirm every scenario is reachable; record `max_cover_step`.\n"
-        "4. Run `fv_run_sby(mode='bmc', depth > max_cover_step)` (use `background=True` for runs that may exceed ~20 min).\n"
-        "5. Escalate to unbounded proofs with `fv_prove_per_property`; triage any CEX via `fv_inspect_cex`.\n"
-        "6. Run a mutation sanity check (`fv_check_mutation`) and generate a registry-bound report (`fv_generate_report`)."
+        "1. Map requirements to labelled checks, including data, timing, legal stalls and errors. Justify assumptions.\n"
+        "2. Call `fv_env_check()` and `fv_analyze_design`. Use a separate harness, not DUT edits.\n"
+        "3. Check reachability with `fv_run_sby(mode='cover')`; distinguish missing depth from proven unreachability. "
+        "Run BMC deep enough to check the consequences, not just the triggers.\n"
+        "4. Choose `fv_prove_per_property` for independent cones or `fv_run_sby(mode='prove')` for joint invariants. "
+        "Triage counterexamples with `fv_inspect_cex`.\n"
+        "5. Use `fv_check_mutation` with exact expected labels. Call `fv_generate_report` with all relevant run IDs; "
+        "state unchecked requirements, model limits and whether hardware equivalence was checked."
     )
 
 
@@ -1524,8 +1539,9 @@ def prompt_triage_cex(vcd_path: str, signals: str = "") -> str:
     return (
         f"Inspect counterexample waveform `{vcd_path}` with `fv_inspect_cex`.{sig_hint}\n"
         "Read `trace_type`, `step_0_state`, and (if present) `step_0_constant_signals`:\n"
-        "- If `bmc_cex`: trace is reachable from reset. Determine if it is an RTL defect, a buggy assertion, or a missing documented environment assumption (re-run cover after adding any `assume`).\n"
-        "- If `k_induction_cex`: state in one sentence why step 0 is unreachable from reset, propose a helper invariant as an `assert` (`h_*`, NEVER `assume`) that is false at step 0, and re-run."
+        "- If `bmc_cex`: verify the initial/reset model and legal inputs before blaming the RTL or assertion.\n"
+        "- If `k_induction_cex`: check whether the starting state is reachable. Reproduce a suspected bug from reset, "
+        "or prove a helper invariant as an `assert` (`h_*`, never `assume`) that excludes the spurious state."
     )
 
 

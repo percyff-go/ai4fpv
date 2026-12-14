@@ -1,4 +1,4 @@
-// Formal harness for sync_fifo demonstrating cover, safety, anyconst data integrity, and probes.
+// Formal harness for sync_fifo: safety, reachability and FWFT data integrity.
 module fv_sync_fifo #(
     parameter int DATA_W = 8,
     parameter int DEPTH  = 4
@@ -45,6 +45,7 @@ module fv_sync_fifo #(
 
     wire f_push = wr_en && !full;
     wire f_pop  = rd_en && !empty;
+    wire f_wait = f_tracked && (f_addr == '0) && !empty && !rd_en;
 
     always @(posedge clk) begin
         if (!rst_n) begin
@@ -75,9 +76,11 @@ module fv_sync_fifo #(
         a_empty_def:    assert (empty == (count == '0));
         a_not_both:     assert (!(full && empty));
         a_data_order:   assert (!(f_tracked && (f_addr == '0) && f_pop) || (rd_data == f_tracked_data));
+        a_fwft_wait:    assert (!f_wait || rd_data == f_tracked_data);
 
         c_reach_full:   cover (full);
         c_tracked_pop:  cover (f_tracked && (f_addr == '0) && f_pop);
+        c_tracked_wait: cover (f_wait);
         c_wrap_empty:   cover (f_past_valid && $past(full) && !full);
     end
 endmodule

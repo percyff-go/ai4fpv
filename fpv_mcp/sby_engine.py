@@ -173,8 +173,19 @@ def _collect_summary_text(root: Optional[Path]) -> str:
     return "\n".join(chunks)
 
 
-def _norm_cover_key(name: str) -> str:
+def normalize_property_name(name: str) -> str:
     return name.replace(".\\", ".").lstrip("\\")
+
+
+# SBY prints --dump-yw/--dump-vcd trace_induct.* even when induction succeeds.
+_INDUCTION_FAILURE = re.compile(
+    r"\bTemporal induction failed\b|\breturned FAIL for induction\b|"
+    r"\bStatus returned by engine for induction:\s*FAIL\b|"
+    r"\bengine_\d+\.induction:[^\n]*\bStatus:\s*failed\b|"
+    r"\bcounterexample trace \[induction\]|"
+    r"\b(?:Writing trace to |counterexample trace:)[^\n]*trace_induct\.(?:vcd|yw)\b",
+    re.IGNORECASE,
+)
 
 
 def _parse_sby_output(output: str, *, summary_text: str = "") -> dict[str, Any]:
@@ -234,7 +245,7 @@ def _parse_sby_output(output: str, *, summary_text: str = "") -> dict[str, Any]:
     seen_covers: set[str] = set()
 
     def _add_cover(name: str, src: str, step: int) -> None:
-        key = _norm_cover_key(name)
+        key = normalize_property_name(name)
         if key in seen_covers:
             return
         seen_covers.add(key)
@@ -277,14 +288,16 @@ def _parse_sby_output(output: str, *, summary_text: str = "") -> dict[str, Any]:
     ):
         failed_asserts.append({"cell": m.group(1), "src": m.group(2), "step": int(m.group(3))})
 
-    induct_failed = bool(re.search(r"Temporal induction failed|trace_induct\.vcd|trace_induct\.yw", output))
+    induct_failed = status != "PASS" and bool(
+        _INDUCTION_FAILURE.search(output) or _INDUCTION_FAILURE.search(summary_text)
+    )
 
     # ABC engines (abc bmc3 / pdr) report a counterexample as a miter frame. SBY then converts
     # the AIGER witness; if post-processing crashes SBY ends in ERROR even though a real
     # failure was found, so keep the output index and frame for recovery / FAIL reporting.
     abc_cex_matches = [
         (int(m.group(1)), int(m.group(2)))
-        for m in re.finditer(r"Output (\d+) of miter .* was asserted in frame (\d+)", output)
+        for m in re.finditer(r"Output (\d+) of miter .* was asserted in frame\s+(\d+)", output)
     ]
     abc_cex = [frame for _, frame in abc_cex_matches]
     abc_cex_output = abc_cex_matches[-1][0] if abc_cex_matches else None
@@ -1108,6 +1121,19 @@ def run_sby(
                     f"Re-run with engine='smtbmc bitwuzla' and depth={parsed['abc_cex_frame'] + 2} to obtain the waveform."
                 )
 
+        elif (
+            parsed["status"] == "FAIL"
+            and parsed["abc_cex_frame"] is not None
+            and not parsed["failed_assertions"]
+            and expect_known
+            and trace_root is not None
+        ):
+            # With VCD output disabled, even a normal ABC failure may only name an output index.
+            _, parsed["failed_assertions"], _ = _recover_abc_cex(
+                trace_root, abc_cex_output=parsed["abc_cex_output"],
+                abc_cex_frame=parsed["abc_cex_frame"], keep_traces=False,
+            )
+
         # `status` is always what the engines found. Whether that is the outcome the task asked
         # for (`expect fail` reachability checks end in FAIL on success) is reported separately,
         # from SBY's own exit code, so a caller never has to guess from `status` alone.
@@ -1579,6 +1605,9 @@ def prove_per_property(
     proves something new. Only unbounded proofs are reused, and only in later rounds, so nothing is
     ever assumed before it is proved.
 
+    `property_indices` refers to zero-based outputs of this elaboration. A subset may have
+    `all_selected_proved=True`, but `all_proved` additionally requires full active coverage.
+
     "rIC3" in `fallback_engines` changes the order: PDR on everything (it settles the easy ones at
     once), rIC3 on what is open, then the other fallback engines on what rIC3 left. `target` says
     where rIC3 runs ("local", or "testhost" for the SSH host as in run_sby; "remote" is accepted
@@ -1714,13 +1743,20 @@ def prove_per_property(
         ywa = json.loads(ywa_path.read_text(encoding="utf-8"))
         assert_list = ywa.get("asserts", [])
         if not assert_list:
+            message = "No active assertions remained after Yosys elaboration; no property was proved."
             return {
-                "ok": True,
+                "ok": False,
+                "verdict": "NO_ACTIVE_ASSERTIONS",
+                "all_proved": False,
+                "all_selected_proved": False,
                 "frontend": resolved_fe,
+                "top": top,
                 "total_properties": 0,
+                "checked_properties": 0,
                 "summary": {},
                 "properties": [],
-                "message": "No active assertions remained after Yosys elaboration (all trivially constant or none present).",
+                "error": message,
+                "warnings": [message],
             }
 
         # Build name -> btor property index map when BTOR was exported
@@ -1734,7 +1770,17 @@ def prove_per_property(
 
         indices = list(range(len(assert_list)))
         if property_indices is not None:
-            indices = [i for i in property_indices if 0 <= i < len(assert_list)]
+            indices = list(dict.fromkeys(property_indices))
+            if not indices:
+                raise ValueError("`property_indices` cannot be empty when specified.")
+            invalid = [i for i in indices if not 0 <= i < len(assert_list)]
+            if invalid:
+                raise ValueError(f"property_indices {invalid} out of range 0..{len(assert_list) - 1}.")
+            if len(indices) < len(assert_list):
+                warnings.append(
+                    f"Partial proof scope: checking {len(indices)}/{len(assert_list)} active assertions. "
+                    "`all_selected_proved` only covers this selection; the rest are unchecked."
+                )
 
         workers = max_workers or config.max_local_workers
 
@@ -1911,16 +1957,16 @@ def prove_per_property(
         for item in results:
             counts[item["verdict"]] = counts.get(item["verdict"], 0) + 1
 
-        all_proved = bool(results) and all(
-            item["verdict"] in ("PROVED", "TRIVIAL_PROVED") for item in results
-        )
+        all_selected_proved = bool(results) and all(item["verdict"] in _PROVED_VERDICTS for item in results)
 
         return {
             "ok": True,
-            "all_proved": all_proved,
+            "all_proved": all_selected_proved and len(results) == len(assert_list),
+            "all_selected_proved": all_selected_proved,
             "frontend": resolved_fe,
             "top": top,
-            "total_properties": len(results),
+            "total_properties": len(assert_list),
+            "checked_properties": len(results),
             "workers": workers,
             "per_property_timeout_sec": per_property_timeout_sec,
             "summary": counts,

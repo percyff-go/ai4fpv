@@ -10,8 +10,17 @@ from typing import Any, Optional, Sequence
 
 from .config import DEFAULT_CONFIG, FPVConfig, to_posix_path
 from .runner import cleanup_workdir, create_isolated_workdir, run_command
-from .sby_engine import run_sby
+from .sby_engine import normalize_property_name, run_sby
 from .yosys_utils import build_read_commands
+
+
+def _matches_assertion(cell: str, expected: str, top: str) -> bool:
+    cell = normalize_property_name(cell)
+    expected = normalize_property_name(expected)
+    # The AIGER map uses paths relative to the top, whereas SBY can include the top.
+    if expected.startswith(top + "."):
+        return cell == expected or f"{top}.{cell}" == expected
+    return cell == expected or cell.endswith("." + expected)
 
 
 def check_targeted_mutations(
@@ -45,7 +54,7 @@ def check_targeted_mutations(
       - find: substring or regex pattern to replace
       - replace: replacement string
       - regex: optional bool (default False)
-      - expected_assertion: optional assertion name/substring expected to fail when this mutant is applied
+      - expected_assertion: optional exact assertion label or hierarchical name expected to fail
     """
     src_paths = [Path(f).resolve() for f in files]
 
@@ -87,6 +96,7 @@ def check_targeted_mutations(
         }
 
     results: list[dict[str, Any]] = []
+    by_name = {Path(p.name): p for p in src_paths}
 
     for idx, mut in enumerate(mutations):
         m_name = str(mut.get("name") or f"mut_{idx + 1}")
@@ -95,42 +105,38 @@ def check_targeted_mutations(
         repl = str(mut.get("replace", ""))
         is_regex = bool(mut.get("regex", False))
         expected_assert = str(mut.get("expected_assertion") or "").strip()
+        path = Path(target_spec)
+        target = by_name.get(path) if path.name == target_spec else path.resolve()
+        if target is None or target not in src_paths:
+            results.append({
+                "name": m_name, "verdict": "FILE_NOT_FOUND", "file": target_spec,
+                "error": f"Mutation target {target_spec!r} is not in `files`.",
+            })
+            continue
+
+        text = target.read_text(encoding="utf-8", errors="replace")
+        if is_regex:
+            new_text, n = re.subn(find_pat, repl, text, count=1)
+        else:
+            n = 1 if find_pat in text else 0
+            new_text = text.replace(find_pat, repl, 1)
+        if n == 0:
+            results.append({
+                "name": m_name, "verdict": "PATTERN_NOT_FOUND", "file": str(target),
+                "error": f"Mutation pattern not found: {find_pat!r}",
+            })
+            continue
 
         workdir = create_isolated_workdir(f"ai4fpv_mut_{idx}_")
         try:
             mutated_files: list[Path] = []
-            applied = False
             for sp in src_paths:
                 dst = workdir / sp.name
-                if not applied and (
-                    str(sp).lower() == target_spec.lower()
-                    or sp.name.lower() == Path(target_spec).name.lower()
-                ):
-                    text = sp.read_text(encoding="utf-8", errors="replace")
-                    if is_regex:
-                        new_text, n = re.subn(find_pat, repl, text, count=1)
-                    else:
-                        n = 1 if find_pat in text else 0
-                        new_text = text.replace(find_pat, repl, 1)
-                    if n == 0:
-                        results.append(
-                            {
-                                "name": m_name,
-                                "verdict": "PATTERN_NOT_FOUND",
-                                "file": str(sp),
-                                "error": f"Mutation pattern not found: {find_pat!r}",
-                            }
-                        )
-                        applied = False
-                        break
+                if sp == target:
                     dst.write_text(new_text, encoding="utf-8")
-                    applied = True
                 else:
                     shutil.copy2(sp, dst)
                 mutated_files.append(dst)
-
-            if not applied:
-                continue
 
             sby_res = run_sby(
                 files=mutated_files,
@@ -155,9 +161,10 @@ def check_targeted_mutations(
             st = sby_res["status"]
             failed_list = sby_res.get("failed_assertions", [])
             if st == "FAIL":
-                if expected_assert:
-                    exp_low = expected_assert.lstrip("\\").lower()
-                    matched = any(exp_low in str(fa).lstrip("\\").lower() for fa in failed_list)
+                if expected_assert and not failed_list:
+                    verdict = "ASSERTION_UNRESOLVED"
+                elif expected_assert:
+                    matched = any(_matches_assertion(fa["cell"], expected_assert, top) for fa in failed_list)
                     verdict = "CAUGHT" if matched else "WRONG_ASSERTION_CAUGHT"
                 else:
                     verdict = "CAUGHT"
@@ -179,13 +186,18 @@ def check_targeted_mutations(
             cleanup_workdir(workdir)
 
     caught = sum(1 for r in results if r["verdict"] == "CAUGHT")
+    unverified = sum(1 for r in results if r["verdict"] == "CAUGHT" and not r.get("expected_assertion"))
     escaped = sum(1 for r in results if r["verdict"] == "ESCAPED")
     wrong_assert = sum(1 for r in results if r["verdict"] == "WRONG_ASSERTION_CAUGHT")
     return {
-        "ok": caught == len(results) and len(results) > 0,
+        "ok": caught == len(mutations) and len(mutations) > 0,
         "baseline_status": "PASS",
-        "total_mutations": len(results),
+        "total_mutations": len(mutations),
         "caught": caught,
+        "unverified_caught": unverified,
+        "warnings": [
+            f"{unverified} caught mutation(s) had no `expected_assertion`; the intended property was not checked."
+        ] if unverified else [],
         "escaped": escaped,
         "wrong_assertion_caught": wrong_assert,
         "results": results,
@@ -619,8 +631,8 @@ def check_mutation_coverage(
             "undecided": undecided,
             "detection_rate_pct": cov_pct,
             "note": (
-                "Detection rate is measured over all sampled mutants (including functionally equivalent ones); "
-                "every ESCAPED and UNDECIDED mutant is returned untruncated in `escaped_details` / `undecided_details` "
+                "Detection rate is caught / (caught + escaped); undecided mutants are excluded. "
+                "Every ESCAPED and UNDECIDED mutant is returned untruncated in `escaped_details` / `undecided_details` "
                 "(re-run any subset via `mutation_ids=[...]` with the same `num_mutations` and `seed`)."
             ),
             "escaped_by_source": [
